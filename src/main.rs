@@ -25,7 +25,63 @@ enum CurrentScreen {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditingField {
     Key,
+    Type,
     Value,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueType {
+    Auto,
+    Str,
+    Int,
+    Uint,
+    F64,
+    Bool,
+    Null,
+    Timestamp,
+    Counter,
+}
+
+impl ValueType {
+    const ALL: [ValueType; 9] = [
+        ValueType::Auto,
+        ValueType::Str,
+        ValueType::Int,
+        ValueType::Uint,
+        ValueType::F64,
+        ValueType::Bool,
+        ValueType::Null,
+        ValueType::Timestamp,
+        ValueType::Counter,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            ValueType::Auto => "auto",
+            ValueType::Str => "str",
+            ValueType::Int => "int",
+            ValueType::Uint => "uint",
+            ValueType::F64 => "f64",
+            ValueType::Bool => "bool",
+            ValueType::Null => "null",
+            ValueType::Timestamp => "timestamp",
+            ValueType::Counter => "counter",
+        }
+    }
+
+    fn from_type_hint(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "str" | "string" => Some(ValueType::Str),
+            "int" => Some(ValueType::Int),
+            "uint" => Some(ValueType::Uint),
+            "f64" | "float" => Some(ValueType::F64),
+            "bool" | "boolean" => Some(ValueType::Bool),
+            "null" => Some(ValueType::Null),
+            "timestamp" => Some(ValueType::Timestamp),
+            "counter" => Some(ValueType::Counter),
+            _ => None,
+        }
+    }
 }
 
 struct App {
@@ -39,6 +95,7 @@ struct App {
 
     key_input: String,
     value_input: String,
+    value_type: ValueType,
     currently_editing: Option<EditingField>,
 
     inspect_rows: Vec<String>,
@@ -74,6 +131,7 @@ fn main() -> Result<()> {
 
         key_input: String::new(),
         value_input: String::new(),
+        value_type: ValueType::Auto,
         currently_editing: None,
 
         inspect_rows: Vec::new(),
@@ -304,9 +362,21 @@ fn handle_editing_keys(app: &mut App, code: KeyCode) {
         KeyCode::Tab => app.toggle_editing_field(),
         KeyCode::Enter => {
             if matches!(app.currently_editing, Some(EditingField::Key)) {
+                app.currently_editing = Some(EditingField::Type);
+            } else if matches!(app.currently_editing, Some(EditingField::Type)) {
                 app.currently_editing = Some(EditingField::Value);
             } else {
                 app.commit_current_pair();
+            }
+        }
+        KeyCode::Left => {
+            if matches!(app.currently_editing, Some(EditingField::Type)) {
+                app.step_value_type(-1);
+            }
+        }
+        KeyCode::Right => {
+            if matches!(app.currently_editing, Some(EditingField::Type)) {
+                app.step_value_type(1);
             }
         }
         KeyCode::Backspace => match app.currently_editing {
@@ -316,15 +386,91 @@ fn handle_editing_keys(app: &mut App, code: KeyCode) {
             Some(EditingField::Value) => {
                 app.value_input.pop();
             }
+            Some(EditingField::Type) => {}
             None => {}
         },
         KeyCode::Char(ch) => match app.currently_editing {
             Some(EditingField::Key) => app.key_input.push(ch),
             Some(EditingField::Value) => app.value_input.push(ch),
+            Some(EditingField::Type) => {
+                if ch == 'a' || ch == 'A' {
+                    app.value_type = ValueType::Auto;
+                } else if ch == 's' || ch == 'S' {
+                    app.value_type = ValueType::Str;
+                } else if ch == 'i' || ch == 'I' {
+                    app.value_type = ValueType::Int;
+                } else if ch == 'u' || ch == 'U' {
+                    app.value_type = ValueType::Uint;
+                } else if ch == 'f' || ch == 'F' {
+                    app.value_type = ValueType::F64;
+                } else if ch == 'b' || ch == 'B' {
+                    app.value_type = ValueType::Bool;
+                } else if ch == 'n' || ch == 'N' {
+                    app.value_type = ValueType::Null;
+                } else if ch == 't' || ch == 'T' {
+                    app.value_type = ValueType::Timestamp;
+                } else if ch == 'c' || ch == 'C' {
+                    app.value_type = ValueType::Counter;
+                }
+            }
             None => {}
         },
         _ => {}
     }
+}
+
+fn detect_editor_value_type(raw_value: &str) -> (ValueType, String) {
+    if raw_value.eq_ignore_ascii_case("null") {
+        return (ValueType::Null, String::new());
+    }
+
+    if let Some((hint, typed)) = raw_value.split_once(':') {
+        if let Some(value_type) = ValueType::from_type_hint(hint) {
+            if value_type == ValueType::Null {
+                return (ValueType::Null, String::new());
+            }
+            return (value_type, typed.to_string());
+        }
+    }
+
+    (ValueType::Auto, raw_value.to_string())
+}
+
+fn build_property_string(key: &str, value_input: &str, value_type: ValueType) -> Result<String> {
+    let raw = value_input.trim();
+
+    let pair = match value_type {
+        ValueType::Auto => format!("{key}={raw}"),
+        ValueType::Str => format!("{key}=str:{raw}"),
+        ValueType::Int => {
+            raw.parse::<i64>().context("Expected int")?;
+            format!("{key}=int:{raw}")
+        }
+        ValueType::Uint => {
+            raw.parse::<u64>().context("Expected uint")?;
+            format!("{key}=uint:{raw}")
+        }
+        ValueType::F64 => {
+            raw.parse::<f64>().context("Expected f64")?;
+            format!("{key}=f64:{raw}")
+        }
+        ValueType::Bool => {
+            parse_bool(raw).context("Expected bool (true/false)")?;
+            format!("{key}=bool:{raw}")
+        }
+        ValueType::Null => format!("{key}=null"),
+        ValueType::Timestamp => {
+            raw.parse::<i64>().context("Expected timestamp as i64")?;
+            format!("{key}=timestamp:{raw}")
+        }
+        ValueType::Counter => {
+            raw.parse::<i64>().context("Expected counter as i64")?;
+            format!("{key}=counter:{raw}")
+        }
+    };
+
+    parse_property(&pair).context("Resulting key/value is not valid")?;
+    Ok(pair)
 }
 
 fn handle_inspect_keys(app: &mut App, code: KeyCode) {
@@ -361,6 +507,7 @@ impl App {
     fn start_new_pair_editing(&mut self) {
         self.key_input.clear();
         self.value_input.clear();
+        self.value_type = ValueType::Auto;
         self.currently_editing = Some(EditingField::Key);
         self.current_screen = CurrentScreen::Editing;
     }
@@ -377,17 +524,36 @@ impl App {
         };
 
         self.key_input = key.to_string();
-        self.value_input = value.to_string();
+        let (detected_type, editor_value) = detect_editor_value_type(value);
+        self.value_type = detected_type;
+        self.value_input = editor_value;
         self.currently_editing = Some(EditingField::Value);
         self.current_screen = CurrentScreen::Editing;
     }
 
     fn toggle_editing_field(&mut self) {
         self.currently_editing = match self.currently_editing {
-            Some(EditingField::Key) => Some(EditingField::Value),
+            Some(EditingField::Key) => Some(EditingField::Type),
+            Some(EditingField::Type) => Some(EditingField::Value),
             Some(EditingField::Value) => Some(EditingField::Key),
             None => Some(EditingField::Key),
         };
+    }
+
+    fn step_value_type(&mut self, delta: isize) {
+        let current_idx = ValueType::ALL
+            .iter()
+            .position(|t| *t == self.value_type)
+            .unwrap_or(0);
+        let len = ValueType::ALL.len() as isize;
+        let mut next = current_idx as isize + delta;
+        if next < 0 {
+            next = len - 1;
+        }
+        if next >= len {
+            next = 0;
+        }
+        self.value_type = ValueType::ALL[next as usize];
     }
 
     fn commit_current_pair(&mut self) {
@@ -397,11 +563,13 @@ impl App {
             return;
         }
 
-        let pair = format!("{key}={}", self.value_input);
-        if parse_property(&pair).is_err() {
-            self.status = String::from("Value is invalid. Use plain value or typed form like int:42");
-            return;
-        }
+        let pair = match build_property_string(key, &self.value_input, self.value_type) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.status = format!("Validation failed: {err}");
+                return;
+            }
+        };
 
         if let Some(idx) = self.properties.iter().position(|p| property_key(p) == key) {
             self.properties[idx] = pair;
@@ -696,15 +864,22 @@ fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     let popup_chunks = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
-        .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Length(2)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(2),
+        ])
         .split(popup_area);
 
     let mut key_block = Block::default().title("Key").borders(Borders::ALL);
-    let mut value_block = Block::default().title("Value (plain or typed, e.g. int:42)").borders(Borders::ALL);
+    let mut type_block = Block::default().title("Type").borders(Borders::ALL);
+    let mut value_block = Block::default().title("Value").borders(Borders::ALL);
     let active_style = Style::default().bg(Color::LightYellow).fg(Color::Black);
 
     match app.currently_editing {
         Some(EditingField::Key) => key_block = key_block.style(active_style),
+        Some(EditingField::Type) => type_block = type_block.style(active_style),
         Some(EditingField::Value) => value_block = value_block.style(active_style),
         None => {}
     }
@@ -712,12 +887,16 @@ fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     let key_paragraph = Paragraph::new(app.key_input.as_str()).block(key_block);
     frame.render_widget(key_paragraph, popup_chunks[0]);
 
-    let value_paragraph = Paragraph::new(app.value_input.as_str()).block(value_block);
-    frame.render_widget(value_paragraph, popup_chunks[1]);
+    let type_paragraph = Paragraph::new(format!("< {} >   (Left/Right)", app.value_type.as_str()))
+        .block(type_block);
+    frame.render_widget(type_paragraph, popup_chunks[1]);
 
-    let help = Paragraph::new("Tab: switch field | Enter: next/save | Esc: cancel")
+    let value_paragraph = Paragraph::new(app.value_input.as_str()).block(value_block);
+    frame.render_widget(value_paragraph, popup_chunks[2]);
+
+    let help = Paragraph::new("Tab: switch field | Enter: next/save | Left/Right: type | Esc: cancel")
         .block(Block::default().borders(Borders::ALL));
-    frame.render_widget(help, popup_chunks[2]);
+    frame.render_widget(help, popup_chunks[3]);
 }
 
 fn render_exit_popup(area: Rect, frame: &mut ratatui::Frame) {
