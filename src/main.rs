@@ -510,6 +510,11 @@ fn handle_main_keys(app: &mut App, code: KeyCode) {
         KeyCode::Enter => app.start_edit_selected_pair(),
         KeyCode::Delete => app.remove_selected_property(),
         KeyCode::Char('b') => app.navigate_up_level(),
+        KeyCode::Esc => {
+            if !app.nav_path.is_empty() {
+                app.navigate_up_level();
+            }
+        }
         KeyCode::Up => {
             app.selected_property = app.selected_property.saturating_sub(1);
         }
