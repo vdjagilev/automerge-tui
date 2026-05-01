@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use automerge::transaction::Transactable;
-use automerge::{AutoCommit, Automerge, ObjType, ROOT, ReadDoc, ScalarValue, Value};
+use automerge::{AutoCommit, Automerge, ChangeHash, ObjType, ROOT, ReadDoc, ScalarValue, Value};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
@@ -196,6 +196,137 @@ fn load_rows_from_path(path: &str) -> Result<Vec<String>> {
         .with_context(|| format!("Failed to read Automerge file at {path}"))?;
     let doc = Automerge::load(&bytes).context("Failed to decode Automerge document")?;
     read_root_rows(&doc)
+}
+
+fn load_debug_rows_from_path(
+    path: &str,
+    nav_path: &[String],
+    selected_key: Option<&str>,
+) -> Result<Vec<String>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("Failed to read Automerge file at {path}"))?;
+    let doc = Automerge::load(&bytes).context("Failed to decode Automerge document")?;
+
+    let mut rows = Vec::new();
+    rows.push(String::from("=== Automerge Selection Debug ==="));
+
+    let mut target_segments = nav_path.to_vec();
+    if let Some(key) = selected_key {
+        target_segments.push(key.to_string());
+    }
+    let target_path = if target_segments.is_empty() {
+        String::from("root")
+    } else {
+        format!("root/{}", target_segments.join("/"))
+    };
+    rows.push(format!("Target path: {target_path}"));
+
+    let stats = doc.stats();
+    rows.push(format!("Doc stats: ops={}", stats.num_ops));
+
+    let heads = doc.get_heads();
+    rows.push(format!("Heads ({}):", heads.len()));
+    for head in &heads {
+        rows.push(format!("  {:?}", head));
+    }
+
+    let changes = doc.get_changes(&[]);
+    rows.push(format!("Changes available: {}", changes.len()));
+
+    if let Some(selected_key) = selected_key {
+        rows.push(String::new());
+        rows.push(String::from("--- Highlighted Value (Current Heads) ---"));
+
+        let parent_obj = resolve_obj_at_heads(&doc, nav_path, None)?;
+        match parent_obj {
+            Some(parent_obj) => {
+                let current = get_prop_dynamic(&doc, &parent_obj, selected_key)?;
+                let all_conflicts = get_all_prop_dynamic(&doc, &parent_obj, selected_key)?;
+
+                if let Some((value, exid)) = current {
+                    rows.push(format!("Selected key: {selected_key}"));
+                    rows.push(format!("Resolved id: {exid}"));
+                    rows.push(format!("Current value: {}", format_value(value)));
+                } else {
+                    rows.push(format!("Selected key '{selected_key}' not found at current heads"));
+                }
+                rows.push(format!("Conflict values: {}", all_conflicts.len()));
+                for (idx, (value, exid)) in all_conflicts.iter().enumerate() {
+                    rows.push(format!("  conflict[{idx}] id={exid} value={}", format_value(value.clone())));
+                }
+            }
+            None => {
+                rows.push(String::from("Could not resolve parent path for highlighted selection"));
+            }
+        }
+
+        rows.push(String::new());
+        rows.push(String::from("--- Highlighted Value Timeline (By Change Head) ---"));
+
+        let mut previous_snapshot = String::new();
+        let mut has_previous = false;
+        for (idx, change) in changes.iter().enumerate() {
+            let one_head = [change.hash()];
+            let snapshot = value_snapshot_for_heads(&doc, nav_path, selected_key, &one_head)?;
+            let changed = !has_previous || snapshot != previous_snapshot;
+            let marker = if changed { "*" } else { " " };
+
+            rows.push(format!(
+                "{} c#{} hash={:?} seq={} actor={} ts={} deps={} start_op={} max_op={} ops={}",
+                marker,
+                idx + 1,
+                change.hash(),
+                change.seq(),
+                change.actor_id(),
+                change.timestamp(),
+                change.deps().len(),
+                change.start_op(),
+                change.max_op(),
+                change.len(),
+            ));
+            rows.push(format!("    value={snapshot}"));
+            if let Some(message) = change.message() {
+                rows.push(format!("    message={message}"));
+            }
+            if !change.deps().is_empty() {
+                rows.push(format!("    deps={:?}", change.deps()));
+            }
+
+            previous_snapshot = snapshot;
+            has_previous = true;
+        }
+    } else {
+        rows.push(String::new());
+        rows.push(String::from("No highlighted entry at this level; showing root summary."));
+        rows.extend(load_rows_from_path(path)?);
+    }
+
+    rows.push(String::new());
+    rows.push(String::from("--- Full Change Metadata ---"));
+    for (idx, change) in changes.iter().enumerate() {
+        rows.push(format!(
+            "c#{} hash={:?} seq={} actor={} ts={} deps={} start_op={} max_op={} ops={} raw_bytes={} extra_bytes={}",
+            idx + 1,
+            change.hash(),
+            change.seq(),
+            change.actor_id(),
+            change.timestamp(),
+            change.deps().len(),
+            change.start_op(),
+            change.max_op(),
+            change.len(),
+            change.raw_bytes().len(),
+            change.extra_bytes().len(),
+        ));
+        if let Some(message) = change.message() {
+            rows.push(format!("  message={message}"));
+        }
+        if !change.deps().is_empty() {
+            rows.push(format!("  deps={:?}", change.deps()));
+        }
+    }
+
+    Ok(rows)
 }
 
 fn create_file_with_props(path: &str, entries: &[RootEntry]) -> Result<()> {
@@ -1052,12 +1183,17 @@ impl App {
             return;
         }
 
-        match load_rows_from_path(&path) {
+        let selected_key = self
+            .current_entries()
+            .and_then(|entries| entries.get(self.selected_property))
+            .map(|entry| entry.key.clone());
+
+        match load_debug_rows_from_path(&path, &self.nav_path, selected_key.as_deref()) {
             Ok(rows) => {
                 self.inspect_rows = rows;
                 self.inspect_scroll = 0;
                 self.current_screen = CurrentScreen::Inspect;
-                self.status = String::from("Inspecting document");
+                self.status = String::from("Inspecting highlighted entry debug history");
             }
             Err(err) => {
                 self.status = format!("Inspect failed: {err}");
@@ -1221,6 +1357,90 @@ fn normalize_list_keys(entries: &mut [RootEntry]) {
     for (idx, entry) in entries.iter_mut().enumerate() {
         entry.key = format!("[{idx}]");
     }
+}
+
+fn parse_list_index_key(key: &str) -> Option<usize> {
+    key.strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .and_then(|v| v.parse::<usize>().ok())
+}
+
+fn get_prop_dynamic<'a>(
+    doc: &'a Automerge,
+    obj: &automerge::ObjId,
+    key: &str,
+) -> Result<Option<(Value<'a>, automerge::ObjId)>> {
+    if let Some(index) = parse_list_index_key(key) {
+        Ok(doc.get(obj, index)?)
+    } else {
+        Ok(doc.get(obj, key)?)
+    }
+}
+
+fn get_prop_at_dynamic<'a>(
+    doc: &'a Automerge,
+    obj: &automerge::ObjId,
+    key: &str,
+    heads: &[ChangeHash],
+) -> Result<Option<(Value<'a>, automerge::ObjId)>> {
+    if let Some(index) = parse_list_index_key(key) {
+        Ok(doc.get_at(obj, index, heads)?)
+    } else {
+        Ok(doc.get_at(obj, key, heads)?)
+    }
+}
+
+fn get_all_prop_dynamic<'a>(
+    doc: &'a Automerge,
+    obj: &automerge::ObjId,
+    key: &str,
+) -> Result<Vec<(Value<'a>, automerge::ObjId)>> {
+    if let Some(index) = parse_list_index_key(key) {
+        Ok(doc.get_all(obj, index)?)
+    } else {
+        Ok(doc.get_all(obj, key)?)
+    }
+}
+
+fn resolve_obj_at_heads(
+    doc: &Automerge,
+    nav_path: &[String],
+    heads: Option<&[ChangeHash]>,
+) -> Result<Option<automerge::ObjId>> {
+    let mut current = ROOT;
+
+    for segment in nav_path {
+        let value = if let Some(heads) = heads {
+            get_prop_at_dynamic(doc, &current, segment, heads)?
+        } else {
+            get_prop_dynamic(doc, &current, segment)?
+        };
+
+        match value {
+            Some((Value::Object(_), id)) => current = id,
+            Some((_, _)) => return Ok(None),
+            None => return Ok(None),
+        }
+    }
+
+    Ok(Some(current))
+}
+
+fn value_snapshot_for_heads(
+    doc: &Automerge,
+    nav_path: &[String],
+    selected_key: &str,
+    heads: &[ChangeHash],
+) -> Result<String> {
+    let Some(parent_obj) = resolve_obj_at_heads(doc, nav_path, Some(heads))? else {
+        return Ok(String::from("<parent-missing>"));
+    };
+
+    let Some((value, id)) = get_prop_at_dynamic(doc, &parent_obj, selected_key, heads)? else {
+        return Ok(String::from("<missing>"));
+    };
+
+    Ok(format!("id={id} value={}", format_value(value)))
 }
 
 fn render(area: Rect, frame: &mut ratatui::Frame, app: &App) {
