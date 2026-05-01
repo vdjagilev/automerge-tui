@@ -65,6 +65,21 @@ enum ValueType {
     Counter,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InspectMode {
+    Simple,
+    Debug,
+}
+
+impl InspectMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            InspectMode::Simple => "simple",
+            InspectMode::Debug => "debug",
+        }
+    }
+}
+
 impl ValueType {
     const ALL: [ValueType; 9] = [
         ValueType::Auto,
@@ -114,6 +129,12 @@ struct App {
 
     inspect_rows: Vec<String>,
     inspect_scroll: u16,
+    inspect_mode: InspectMode,
+    inspect_version_index: usize,
+    inspect_version_count: usize,
+    inspect_target_nav_path: Vec<String>,
+    inspect_target_key: Option<String>,
+    inspect_doc_bytes: Vec<u8>,
 
     status: String,
     should_quit: bool,
@@ -171,6 +192,12 @@ fn main() -> Result<()> {
 
         inspect_rows: Vec::new(),
         inspect_scroll: 0,
+        inspect_mode: InspectMode::Debug,
+        inspect_version_index: 0,
+        inspect_version_count: 1,
+        inspect_target_nav_path: Vec::new(),
+        inspect_target_key: None,
+        inspect_doc_bytes: Vec::new(),
 
         status: String::from("r: reload  e: new pair  Enter: edit selected  s: save  i: inspect"),
         should_quit: false,
@@ -191,24 +218,67 @@ fn parse_initial_path(args: &[String]) -> Option<String> {
     }
 }
 
-fn load_rows_from_path(path: &str) -> Result<Vec<String>> {
-    let bytes = std::fs::read(&path)
-        .with_context(|| format!("Failed to read Automerge file at {path}"))?;
-    let doc = Automerge::load(&bytes).context("Failed to decode Automerge document")?;
-    read_root_rows(&doc)
-}
-
-fn load_debug_rows_from_path(
+fn load_inspect_rows_from_path(
     path: &str,
     nav_path: &[String],
     selected_key: Option<&str>,
-) -> Result<Vec<String>> {
+    inspect_mode: InspectMode,
+    inspect_version_index: usize,
+) -> Result<(Vec<String>, usize)> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("Failed to read Automerge file at {path}"))?;
+    load_inspect_rows_from_bytes(
+        &bytes,
+        nav_path,
+        selected_key,
+        inspect_mode,
+        inspect_version_index,
+    )
+}
+
+fn load_inspect_rows_from_bytes(
+    bytes: &[u8],
+    nav_path: &[String],
+    selected_key: Option<&str>,
+    inspect_mode: InspectMode,
+    inspect_version_index: usize,
+) -> Result<(Vec<String>, usize)> {
     let doc = Automerge::load(&bytes).context("Failed to decode Automerge document")?;
+    load_inspect_rows_from_doc(&doc, nav_path, selected_key, inspect_mode, inspect_version_index)
+}
+
+fn load_inspect_rows_from_doc(
+    doc: &Automerge,
+    nav_path: &[String],
+    selected_key: Option<&str>,
+    inspect_mode: InspectMode,
+    inspect_version_index: usize,
+) -> Result<(Vec<String>, usize)> {
+    let changes = doc.get_changes(&[]);
+    let version_count = changes.len() + 1;
+    let version_idx = inspect_version_index.min(changes.len());
+    let selected_change_pos = if version_idx == 0 {
+        None
+    } else {
+        Some(changes.len() - version_idx)
+    };
+    let version_heads: Option<Vec<ChangeHash>> = if version_idx == 0 {
+        None
+    } else {
+        selected_change_pos.map(|pos| vec![changes[pos].hash()])
+    };
+    let version_label = if version_idx == 0 {
+        String::from("current-heads")
+    } else {
+        format!("change-{}", version_idx)
+    };
 
     let mut rows = Vec::new();
-    rows.push(String::from("=== Automerge Selection Debug ==="));
+    rows.push(format!(
+        "=== Automerge Inspect ({}, {}) ===",
+        inspect_mode.as_str(),
+        version_label
+    ));
 
     let mut target_segments = nav_path.to_vec();
     if let Some(key) = selected_key {
@@ -220,35 +290,43 @@ fn load_debug_rows_from_path(
         format!("root/{}", target_segments.join("/"))
     };
     rows.push(format!("Target path: {target_path}"));
+    rows.push(format!("Version index: {version_idx}/{}", changes.len()));
 
     let stats = doc.stats();
     rows.push(format!("Doc stats: ops={}", stats.num_ops));
 
-    let heads = doc.get_heads();
+    let heads = version_heads.clone().unwrap_or_else(|| doc.get_heads());
     rows.push(format!("Heads ({}):", heads.len()));
     for head in &heads {
         rows.push(format!("  {:?}", head));
     }
 
-    let changes = doc.get_changes(&[]);
     rows.push(format!("Changes available: {}", changes.len()));
 
     if let Some(selected_key) = selected_key {
         rows.push(String::new());
-        rows.push(String::from("--- Highlighted Value (Current Heads) ---"));
+        rows.push(String::from("--- Highlighted Value Snapshot ---"));
 
-        let parent_obj = resolve_obj_at_heads(&doc, nav_path, None)?;
+        let parent_obj = resolve_obj_at_heads(&doc, nav_path, version_heads.as_deref())?;
         match parent_obj {
             Some(parent_obj) => {
-                let current = get_prop_dynamic(&doc, &parent_obj, selected_key)?;
-                let all_conflicts = get_all_prop_dynamic(&doc, &parent_obj, selected_key)?;
+                let current = if let Some(heads) = version_heads.as_deref() {
+                    get_prop_at_dynamic(doc, &parent_obj, selected_key, heads)?
+                } else {
+                    get_prop_dynamic(doc, &parent_obj, selected_key)?
+                };
+                let all_conflicts = if let Some(heads) = version_heads.as_deref() {
+                    get_all_prop_at_dynamic(doc, &parent_obj, selected_key, heads)?
+                } else {
+                    get_all_prop_dynamic(doc, &parent_obj, selected_key)?
+                };
 
                 if let Some((value, exid)) = current {
                     rows.push(format!("Selected key: {selected_key}"));
                     rows.push(format!("Resolved id: {exid}"));
-                    rows.push(format!("Current value: {}", format_value(value)));
+                    rows.push(format!("Value: {}", format_value(value)));
                 } else {
-                    rows.push(format!("Selected key '{selected_key}' not found at current heads"));
+                    rows.push(format!("Selected key '{selected_key}' not found at chosen version"));
                 }
                 rows.push(format!("Conflict values: {}", all_conflicts.len()));
                 for (idx, (value, exid)) in all_conflicts.iter().enumerate() {
@@ -260,21 +338,99 @@ fn load_debug_rows_from_path(
             }
         }
 
+        if inspect_mode == InspectMode::Debug {
+            rows.push(String::new());
+            rows.push(String::from("--- Highlighted Value Timeline (By Change Head) ---"));
+
+            let mut previous_snapshot = String::new();
+            let mut has_previous = false;
+            for (idx, change) in changes.iter().enumerate().rev() {
+                let one_head = [change.hash()];
+                let snapshot = value_snapshot_for_heads(doc, nav_path, selected_key, &one_head)?;
+                let changed = !has_previous || snapshot != previous_snapshot;
+                let marker = if changed { "*" } else { " " };
+                let display_version = changes.len() - idx;
+                let selected_marker = if version_idx == display_version {
+                    "<selected>"
+                } else {
+                    ""
+                };
+
+                rows.push(format!(
+                    "{} v#{} {} hash={:?} seq={} actor={} ts={} deps={} start_op={} max_op={} ops={}",
+                    marker,
+                    display_version,
+                    selected_marker,
+                    change.hash(),
+                    change.seq(),
+                    change.actor_id(),
+                    change.timestamp(),
+                    change.deps().len(),
+                    change.start_op(),
+                    change.max_op(),
+                    change.len(),
+                ));
+                rows.push(format!("    value={snapshot}"));
+                if let Some(message) = change.message() {
+                    rows.push(format!("    message={message}"));
+                }
+                if !change.deps().is_empty() {
+                    rows.push(format!("    deps={:?}", change.deps()));
+                }
+
+                previous_snapshot = snapshot;
+                has_previous = true;
+            }
+        }
+    } else {
         rows.push(String::new());
-        rows.push(String::from("--- Highlighted Value Timeline (By Change Head) ---"));
+        rows.push(String::from("No highlighted entry at this level; showing root summary."));
+        if let Some(heads) = version_heads.as_deref() {
+            rows.extend(read_root_rows_at(doc, heads)?);
+        } else {
+            rows.extend(read_root_rows(doc)?);
+        }
+    }
 
-        let mut previous_snapshot = String::new();
-        let mut has_previous = false;
-        for (idx, change) in changes.iter().enumerate() {
-            let one_head = [change.hash()];
-            let snapshot = value_snapshot_for_heads(&doc, nav_path, selected_key, &one_head)?;
-            let changed = !has_previous || snapshot != previous_snapshot;
-            let marker = if changed { "*" } else { " " };
-
+    if inspect_mode == InspectMode::Debug {
+        rows.push(String::new());
+        rows.push(String::from("--- Full Change Metadata ---"));
+        for (idx, change) in changes.iter().enumerate().rev() {
+            let display_version = changes.len() - idx;
+            let selected_marker = if version_idx == display_version {
+                " <selected>"
+            } else {
+                ""
+            };
             rows.push(format!(
-                "{} c#{} hash={:?} seq={} actor={} ts={} deps={} start_op={} max_op={} ops={}",
-                marker,
-                idx + 1,
+                "v#{}{} hash={:?} seq={} actor={} ts={} deps={} start_op={} max_op={} ops={} raw_bytes={} extra_bytes={}",
+                display_version,
+                selected_marker,
+                change.hash(),
+                change.seq(),
+                change.actor_id(),
+                change.timestamp(),
+                change.deps().len(),
+                change.start_op(),
+                change.max_op(),
+                change.len(),
+                change.raw_bytes().len(),
+                change.extra_bytes().len(),
+            ));
+            if let Some(message) = change.message() {
+                rows.push(format!("  message={message}"));
+            }
+            if !change.deps().is_empty() {
+                rows.push(format!("  deps={:?}", change.deps()));
+            }
+        }
+    } else if version_idx > 0 {
+        if let Some(pos) = selected_change_pos {
+            let change = &changes[pos];
+            rows.push(String::new());
+            rows.push(String::from("--- Selected Version Metadata ---"));
+            rows.push(format!(
+                "hash={:?} seq={} actor={} ts={} deps={} start_op={} max_op={} ops={}",
                 change.hash(),
                 change.seq(),
                 change.actor_id(),
@@ -284,49 +440,31 @@ fn load_debug_rows_from_path(
                 change.max_op(),
                 change.len(),
             ));
-            rows.push(format!("    value={snapshot}"));
             if let Some(message) = change.message() {
-                rows.push(format!("    message={message}"));
+                rows.push(format!("message={message}"));
             }
-            if !change.deps().is_empty() {
-                rows.push(format!("    deps={:?}", change.deps()));
-            }
-
-            previous_snapshot = snapshot;
-            has_previous = true;
         }
+    }
+
+    Ok((rows, version_count))
+}
+
+fn build_preview_doc_bytes(path: &str, entries: &[RootEntry]) -> Result<Vec<u8>> {
+    let mut doc = if std::path::Path::new(path).exists() {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Failed to read existing Automerge file at {path}"))?;
+        AutoCommit::load(&bytes)
+            .with_context(|| format!("Failed to decode existing Automerge file at {path}"))?
     } else {
-        rows.push(String::new());
-        rows.push(String::from("No highlighted entry at this level; showing root summary."));
-        rows.extend(load_rows_from_path(path)?);
+        AutoCommit::new()
+    };
+
+    sync_root_keys(&mut doc, entries)?;
+    for entry in entries {
+        put_root_entry(&mut doc, entry)?;
     }
 
-    rows.push(String::new());
-    rows.push(String::from("--- Full Change Metadata ---"));
-    for (idx, change) in changes.iter().enumerate() {
-        rows.push(format!(
-            "c#{} hash={:?} seq={} actor={} ts={} deps={} start_op={} max_op={} ops={} raw_bytes={} extra_bytes={}",
-            idx + 1,
-            change.hash(),
-            change.seq(),
-            change.actor_id(),
-            change.timestamp(),
-            change.deps().len(),
-            change.start_op(),
-            change.max_op(),
-            change.len(),
-            change.raw_bytes().len(),
-            change.extra_bytes().len(),
-        ));
-        if let Some(message) = change.message() {
-            rows.push(format!("  message={message}"));
-        }
-        if !change.deps().is_empty() {
-            rows.push(format!("  deps={:?}", change.deps()));
-        }
-    }
-
-    Ok(rows)
+    Ok(doc.save())
 }
 
 fn create_file_with_props(path: &str, entries: &[RootEntry]) -> Result<()> {
@@ -805,6 +943,10 @@ fn handle_inspect_keys(app: &mut App, code: KeyCode) {
     match code {
         KeyCode::Char('q') => app.enter_exit_prompt(),
         KeyCode::Char('b') | KeyCode::Esc => app.current_screen = CurrentScreen::Main,
+        KeyCode::Char('d') => app.toggle_inspect_mode(),
+        KeyCode::Char('v') => app.reset_inspect_version(),
+        KeyCode::Left => app.step_inspect_version(-1),
+        KeyCode::Right => app.step_inspect_version(1),
         KeyCode::Up => {
             app.inspect_scroll = app.inspect_scroll.saturating_sub(1);
         }
@@ -1178,25 +1320,132 @@ impl App {
             return;
         }
 
-        if let Err(err) = create_file_with_props(&path, &self.entries) {
-            self.status = format!("Could not apply staged properties: {err}");
-            return;
-        }
-
         let selected_key = self
             .current_entries()
             .and_then(|entries| entries.get(self.selected_property))
             .map(|entry| entry.key.clone());
 
-        match load_debug_rows_from_path(&path, &self.nav_path, selected_key.as_deref()) {
+        self.inspect_target_nav_path = self.nav_path.clone();
+        self.inspect_target_key = selected_key;
+        self.inspect_version_index = 0;
+
+        let preview_bytes = match build_preview_doc_bytes(&path, &self.entries) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.status = format!("Inspect prep failed: {err}");
+                return;
+            }
+        };
+        self.inspect_doc_bytes = preview_bytes;
+
+        match self.refresh_inspect_rows() {
             Ok(rows) => {
                 self.inspect_rows = rows;
                 self.inspect_scroll = 0;
                 self.current_screen = CurrentScreen::Inspect;
-                self.status = String::from("Inspecting highlighted entry debug history");
+                self.status = String::from("Inspecting highlighted entry (read-only preview)");
             }
             Err(err) => {
                 self.status = format!("Inspect failed: {err}");
+            }
+        }
+    }
+
+    fn refresh_inspect_rows(&mut self) -> Result<Vec<String>> {
+        let (rows, version_count) = if self.inspect_doc_bytes.is_empty() {
+            let path = self.path_input.trim();
+            load_inspect_rows_from_path(
+                path,
+                &self.inspect_target_nav_path,
+                self.inspect_target_key.as_deref(),
+                self.inspect_mode,
+                self.inspect_version_index,
+            )?
+        } else {
+            load_inspect_rows_from_bytes(
+                &self.inspect_doc_bytes,
+                &self.inspect_target_nav_path,
+                self.inspect_target_key.as_deref(),
+                self.inspect_mode,
+                self.inspect_version_index,
+            )?
+        };
+
+        self.inspect_version_count = version_count;
+        if self.inspect_version_count > 0 {
+            self.inspect_version_index = self
+                .inspect_version_index
+                .min(self.inspect_version_count.saturating_sub(1));
+        } else {
+            self.inspect_version_index = 0;
+        }
+        Ok(rows)
+    }
+
+    fn toggle_inspect_mode(&mut self) {
+        self.inspect_mode = match self.inspect_mode {
+            InspectMode::Simple => InspectMode::Debug,
+            InspectMode::Debug => InspectMode::Simple,
+        };
+
+        match self.refresh_inspect_rows() {
+            Ok(rows) => {
+                self.inspect_rows = rows;
+                self.inspect_scroll = 0;
+                self.status = format!("Inspect mode: {}", self.inspect_mode.as_str());
+            }
+            Err(err) => {
+                self.status = format!("Inspect refresh failed: {err}");
+            }
+        }
+    }
+
+    fn reset_inspect_version(&mut self) {
+        self.inspect_version_index = 0;
+        match self.refresh_inspect_rows() {
+            Ok(rows) => {
+                self.inspect_rows = rows;
+                self.inspect_scroll = 0;
+                self.status = String::from("Inspect version reset to current heads");
+            }
+            Err(err) => {
+                self.status = format!("Inspect refresh failed: {err}");
+            }
+        }
+    }
+
+    fn step_inspect_version(&mut self, delta: isize) {
+        if self.inspect_version_count <= 1 {
+            self.status = String::from("No historical versions available");
+            return;
+        }
+
+        let max_idx = self.inspect_version_count.saturating_sub(1) as isize;
+        let mut next = self.inspect_version_index as isize + delta;
+        if next < 0 {
+            next = 0;
+        }
+        if next > max_idx {
+            next = max_idx;
+        }
+
+        if next as usize == self.inspect_version_index {
+            return;
+        }
+
+        self.inspect_version_index = next as usize;
+        match self.refresh_inspect_rows() {
+            Ok(rows) => {
+                self.inspect_rows = rows;
+                self.inspect_scroll = 0;
+                if self.inspect_version_index == 0 {
+                    self.status = String::from("Inspecting current heads");
+                } else {
+                    self.status = format!("Inspecting change version {}", self.inspect_version_index);
+                }
+            }
+            Err(err) => {
+                self.status = format!("Inspect refresh failed: {err}");
             }
         }
     }
@@ -1402,6 +1651,19 @@ fn get_all_prop_dynamic<'a>(
     }
 }
 
+fn get_all_prop_at_dynamic<'a>(
+    doc: &'a Automerge,
+    obj: &automerge::ObjId,
+    key: &str,
+    heads: &[ChangeHash],
+) -> Result<Vec<(Value<'a>, automerge::ObjId)>> {
+    if let Some(index) = parse_list_index_key(key) {
+        Ok(doc.get_all_at(obj, index, heads)?)
+    } else {
+        Ok(doc.get_all_at(obj, key, heads)?)
+    }
+}
+
 fn resolve_obj_at_heads(
     doc: &Automerge,
     nav_path: &[String],
@@ -1539,6 +1801,13 @@ fn render_inspect(area: Rect, frame: &mut ratatui::Frame, app: &App) {
         Span::styled("Automerge Inspect", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         Span::raw(" | Path: "),
         Span::styled(app.path_input.as_str(), Style::default().fg(Color::Cyan)),
+        Span::raw(" | Mode: "),
+        Span::styled(app.inspect_mode.as_str(), Style::default().fg(Color::Green)),
+        Span::raw(" | Version: "),
+        Span::styled(
+            format!("{}/{}", app.inspect_version_index, app.inspect_version_count.saturating_sub(1)),
+            Style::default().fg(Color::LightBlue),
+        ),
     ]))
     .block(Block::default().borders(Borders::ALL));
     frame.render_widget(title, chunks[0]);
@@ -1578,11 +1847,25 @@ fn render_inspect(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     frame.render_widget(mode_footer, footer_chunks[0]);
 
     let key_footer = Paragraph::new(Line::from(vec![Span::styled(
-        "b/esc:back  q:quit  up/down:scroll",
+        "b/esc:back  q:quit  up/down:scroll  left/right:version  d:mode  v:current",
         Style::default().fg(Color::LightRed),
     )]))
     .block(Block::default().borders(Borders::ALL));
     frame.render_widget(key_footer, footer_chunks[1]);
+}
+
+fn read_root_rows_at(doc: &Automerge, heads: &[ChangeHash]) -> Result<Vec<String>> {
+    let mut rows = Vec::new();
+
+    for entry in doc.map_range_at(ROOT, .., heads) {
+        let key = entry.key.to_string();
+        let id = entry.id();
+        let value_text = format_value(entry.value.into_value());
+        rows.push(format!("{key}: {value_text} [{id}]"));
+    }
+
+    rows.sort();
+    Ok(rows)
 }
 
 fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
