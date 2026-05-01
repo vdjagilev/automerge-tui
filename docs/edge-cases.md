@@ -1,0 +1,69 @@
+# Edge Cases and Expectations
+
+## File and IO
+
+1. Empty path input.
+- Expect validation error and no save/inspect action.
+
+2. Non-existent file on reload.
+- Expect empty properties list; should not crash.
+
+3. Existing file is not valid Automerge binary.
+- Expect decode error surfaced in status.
+
+4. File permissions prevent read/write.
+- Expect actionable status error.
+
+## Property Parsing
+
+1. Missing '=' in property pair.
+- Reject and keep editing mode active.
+
+2. Empty key (e.g., '=value').
+- Reject as invalid.
+
+3. Explicit type parse failures (`int:abc`, `bool:maybe`).
+- Reject and show parse error.
+
+4. Duplicate keys.
+- Last edit should replace existing staged key entry.
+
+5. Strings with ':' characters.
+- Typed format uses first ':' after '=' as type separator.
+- Recommend `str:` prefix for clarity when ambiguous.
+
+## UI and Navigation
+
+1. Back from inspect to main.
+- Staged properties should remain intact.
+
+2. Switching screens repeatedly.
+- No implicit reset of edit buffers unless user commits/cancels.
+
+3. Selection bounds after delete.
+- Selected index should clamp safely.
+
+4. Very long property values.
+- UI should remain usable; text may clip/wrap depending on widget.
+
+5. Terminal resize while popup visible.
+- Popup should remain centered relative to new area.
+
+## Data Coverage Limits (Current)
+
+1. Prefill/editing currently targets root scalar values.
+- Nested objects are not yet directly editable in popup flow.
+
+2. Bytes/unknown scalar types may be skipped in editable prefill.
+- Inspect view should still surface them where possible.
+
+## Future Feature Risk Areas
+
+1. Nested tree editing
+- Must define stable path addressing and object identity handling.
+
+2. History view
+- Must avoid expensive full recompute on every key event.
+
+3. Rich rendering (markdown/binary)
+- Must separate display transforms from persisted CRDT values.
