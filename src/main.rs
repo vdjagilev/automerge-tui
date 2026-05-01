@@ -1,6 +1,7 @@
 use std::env;
 use std::io;
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use automerge::transaction::Transactable;
@@ -51,6 +52,70 @@ impl ThemeKind {
             ThemeKind::TokyoMidnight => ThemeKind::Monokai,
         }
     }
+
+    fn from_raw(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "monokai" => Some(ThemeKind::Monokai),
+            "tokyo-midnight" | "tokyo_midnight" | "tokyomidnight" | "tokyo midnight" => {
+                Some(ThemeKind::TokyoMidnight)
+            }
+            _ => None,
+        }
+    }
+
+    fn as_config_value(self) -> &'static str {
+        match self {
+            ThemeKind::Monokai => "monokai",
+            ThemeKind::TokyoMidnight => "tokyo-midnight",
+        }
+    }
+}
+
+const THEME_ENV_VAR: &str = "AUTOMERGE_TUI_THEME";
+
+fn theme_config_path() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        let xdg = xdg.trim();
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("automerge-tui").join("theme"));
+        }
+    }
+
+    env::var("HOME")
+        .ok()
+        .map(|home| PathBuf::from(home).join(".config").join("automerge-tui").join("theme"))
+}
+
+fn load_theme_from_config() -> Option<ThemeKind> {
+    let path = theme_config_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    ThemeKind::from_raw(&raw)
+}
+
+fn load_initial_theme() -> ThemeKind {
+    if let Ok(raw) = env::var(THEME_ENV_VAR) {
+        if let Some(theme) = ThemeKind::from_raw(&raw) {
+            return theme;
+        }
+    }
+
+    load_theme_from_config().unwrap_or(ThemeKind::Monokai)
+}
+
+fn save_theme_to_config(theme: ThemeKind) -> Result<()> {
+    let Some(path) = theme_config_path() else {
+        anyhow::bail!("Could not resolve config directory");
+    };
+
+    let Some(parent) = path.parent() else {
+        anyhow::bail!("Could not resolve config parent directory");
+    };
+
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create config directory at {}", parent.display()))?;
+    std::fs::write(&path, theme.as_config_value())
+        .with_context(|| format!("Failed to write theme config at {}", path.display()))?;
+    Ok(())
 }
 
 fn palette(theme: ThemeKind) -> Palette {
@@ -272,6 +337,8 @@ fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let initial_path = parse_initial_path(&args);
 
+    let initial_theme = load_initial_theme();
+
     let mut app = App {
         current_screen: CurrentScreen::Main,
         previous_screen: CurrentScreen::Main,
@@ -305,7 +372,7 @@ fn main() -> Result<()> {
 
         status: String::from("r: reload  e: new pair  Enter: edit selected  s: save  i: inspect"),
         should_quit: false,
-        theme_kind: ThemeKind::Monokai,
+        theme_kind: initial_theme,
     };
 
     if !app.path_input.is_empty() {
@@ -1126,7 +1193,17 @@ impl App {
 
     fn toggle_theme(&mut self) {
         self.theme_kind = self.theme_kind.toggled();
-        self.status = format!("Theme switched to {}", self.theme_kind.as_str());
+        match save_theme_to_config(self.theme_kind) {
+            Ok(()) => {
+                self.status = format!("Theme switched to {}", self.theme_kind.as_str());
+            }
+            Err(err) => {
+                self.status = format!(
+                    "Theme switched to {} (not persisted: {err})",
+                    self.theme_kind.as_str()
+                );
+            }
+        }
     }
 
     fn request_path_for(&mut self, action: PathPromptAction) {
