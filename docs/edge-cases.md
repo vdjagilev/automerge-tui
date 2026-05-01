@@ -14,6 +14,9 @@
 4. File permissions prevent read/write.
 - Expect actionable status error.
 
+5. Inspect requested from staged unsaved edits.
+- Expect preview-byte inspect path to avoid writing file contents.
+
 ## Property Parsing
 
 1. Missing '=' in property pair.
@@ -48,6 +51,12 @@
 
 5. Terminal resize while popup visible.
 - Popup should remain centered relative to new area.
+
+6. Path-required actions triggered with empty path.
+- Enter path-prompt mode and preserve requested action context (reload/save/inspect).
+
+7. Ctrl+C in any mode.
+- Set `should_quit` and exit loop without destructive side effects.
 
 ## Data Coverage Limits (Current)
 

@@ -30,6 +30,10 @@ These documents are the primary context source for ongoing development.
 5. Keep changes incremental.
 - Prefer small, testable updates over large rewrites.
 
+6. Protect behavior with focused tests.
+- For changes in mode dispatch, transitions, persistence, or inspect versioning, update/add targeted tests in `input_controller`, `app_logic`, `persistence`, or `inspect`.
+- Validate with `cargo test` and `cargo check` before considering work complete.
+
 ## Coding Priorities
 
 1. Correctness of state transitions and persistence.

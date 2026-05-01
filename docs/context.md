@@ -23,7 +23,18 @@ This project is a terminal UI (TUI) for inspecting and editing Automerge CRDT do
 3. Add/edit/delete staged entries in UI (scalar, text, map, list).
 4. Drill into nested map/list entries and edit at the current level.
 5. Save staged properties to disk.
-5. Open inspect screen to browse root values.
+6. Open inspect screen for current-heads or versioned history snapshots.
+
+## Current Code Organization
+
+- `src/main.rs`: startup, terminal lifecycle, and main event loop orchestration.
+- `src/state.rs`: `App` state and mode enums (`CurrentScreen`, `InspectMode`, etc.).
+- `src/domain.rs` + `src/domain_logic.rs`: data model and pure parsing/transform helpers.
+- `src/persistence.rs`: Automerge save/load/preview-byte behavior.
+- `src/inspect.rs`: inspect row generation with mode-aware and version-aware metadata.
+- `src/app_logic.rs`: app state transitions and screen-level behavior methods.
+- `src/input_controller.rs` + mode mappers: centralized key dispatch by screen/mode.
+- `src/ui.rs` + `src/ui/*`: render coordination and screen/dialog subviews.
 
 ## Data Scope (Current)
 
@@ -32,4 +43,13 @@ This project is a terminal UI (TUI) for inspecting and editing Automerge CRDT do
 - List levels use automatic `[index]` keys and normalize indexes after mutations.
 - Text objects are loaded, editable in the popup, and preserved on save.
 - Inspect view displays readable root entries with value type and object id context.
+- Inspect supports `simple` and `debug` modes and version stepping over document change heads.
 - Unsupported property types are skipped during editable prefill.
+
+## Test Coverage Baseline
+
+- `domain_logic` tests cover parser/value helper behavior.
+- `input_controller` tests cover mode-specific key dispatch and critical transitions.
+- `app_logic` tests cover selected state transitions (navigation/editing/value-type stepping).
+- `persistence` tests cover roundtrip load/save, stale-key pruning, and preview-bytes behavior.
+- `inspect` tests cover version counting, historical selected-value snapshots, and clamped version index handling.
