@@ -1,6 +1,12 @@
 # automerge-tui
 
-A terminal UI for loading, inspecting, and editing Automerge CRDT documents.
+A terminal UI for loading, inspecting, and editing Automerge CRDT documents. Just a vibe-coded stuff.
+
+![Main view](docs/screen1.png)
+
+![Inspect and history view](docs/screen2.png)
+
+![Dialog view](docs/screen3.png)
 
 ## What This Project Is About
 
