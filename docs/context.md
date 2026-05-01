@@ -20,12 +20,16 @@ This project is a terminal UI (TUI) for inspecting and editing Automerge CRDT do
 
 1. Load a document path in the main screen.
 2. Reload existing editable root properties from disk.
-3. Add/edit/delete staged key-value properties in UI.
-4. Save staged properties to disk.
+3. Add/edit/delete staged entries in UI (scalar, text, map, list).
+4. Drill into nested map/list entries and edit at the current level.
+5. Save staged properties to disk.
 5. Open inspect screen to browse root values.
 
 ## Data Scope (Current)
 
-- Editing currently focuses on root scalar properties.
+- Editing supports nested map/list containers via drill-down navigation.
+- Popup editing supports entry kind selection: scalar, text, map, list.
+- List levels use automatic `[index]` keys and normalize indexes after mutations.
+- Text objects are loaded, editable in the popup, and preserved on save.
 - Inspect view displays readable root entries with value type and object id context.
 - Unsupported property types are skipped during editable prefill.

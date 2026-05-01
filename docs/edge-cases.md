@@ -51,11 +51,14 @@
 
 ## Data Coverage Limits (Current)
 
-1. Prefill/editing currently targets root scalar values.
-- Nested objects are not yet directly editable in popup flow.
+1. Nested map/list entries are editable via drill-down.
+- List levels should keep keys auto-indexed (`[0]`, `[1]`, ...) after add/delete.
 
 2. Bytes/unknown scalar types may be skipped in editable prefill.
 - Inspect view should still surface them where possible.
+
+3. Text objects are preserved during load/save.
+- Direct text editing uses the popup Value field when kind is `text`.
 
 ## Future Feature Risk Areas
 

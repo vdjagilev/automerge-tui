@@ -1,9 +1,10 @@
 use std::env;
 use std::io;
+use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use automerge::transaction::Transactable;
-use automerge::{AutoCommit, Automerge, ROOT, ReadDoc, ScalarValue, Value};
+use automerge::{AutoCommit, Automerge, ObjType, ROOT, ReadDoc, ScalarValue, Value};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
@@ -25,8 +26,30 @@ enum CurrentScreen {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditingField {
     Key,
+    Kind,
     Type,
     Value,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Scalar,
+    Text,
+    Map,
+    List,
+}
+
+impl EntryKind {
+    const ALL: [EntryKind; 4] = [EntryKind::Scalar, EntryKind::Text, EntryKind::Map, EntryKind::List];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            EntryKind::Scalar => "scalar",
+            EntryKind::Text => "text",
+            EntryKind::Map => "map",
+            EntryKind::List => "list",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,20 +91,6 @@ impl ValueType {
             ValueType::Counter => "counter",
         }
     }
-
-    fn from_type_hint(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "str" | "string" => Some(ValueType::Str),
-            "int" => Some(ValueType::Int),
-            "uint" => Some(ValueType::Uint),
-            "f64" | "float" => Some(ValueType::F64),
-            "bool" | "boolean" => Some(ValueType::Bool),
-            "null" => Some(ValueType::Null),
-            "timestamp" => Some(ValueType::Timestamp),
-            "counter" => Some(ValueType::Counter),
-            _ => None,
-        }
-    }
 }
 
 struct App {
@@ -89,12 +98,17 @@ struct App {
     previous_screen: CurrentScreen,
 
     path_input: String,
-    properties: Vec<String>,
+    entries: Vec<RootEntry>,
+    nav_path: Vec<String>,
+    nav_is_list_stack: Vec<bool>,
+    nav_selection_stack: Vec<usize>,
     selected_property: usize,
     loaded_from_path: Option<String>,
 
     key_input: String,
     value_input: String,
+    editing_kind: EntryKind,
+    editing_index: Option<usize>,
     value_type: ValueType,
     currently_editing: Option<EditingField>,
 
@@ -105,6 +119,7 @@ struct App {
     should_quit: bool,
 }
 
+#[derive(Clone)]
 enum PropValue {
     Null,
     Bool(bool),
@@ -116,6 +131,21 @@ enum PropValue {
     Str(String),
 }
 
+#[derive(Clone)]
+enum RootValue {
+    Scalar(PropValue),
+    Map(Vec<RootEntry>),
+    List(Vec<RootEntry>),
+    Text(String),
+    Table(Vec<RootEntry>),
+}
+
+#[derive(Clone)]
+struct RootEntry {
+    key: String,
+    value: RootValue,
+}
+
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let initial_path = parse_initial_path(&args);
@@ -125,12 +155,17 @@ fn main() -> Result<()> {
         previous_screen: CurrentScreen::Main,
 
         path_input: initial_path.unwrap_or_default(),
-        properties: Vec::new(),
+        entries: Vec::new(),
+        nav_path: Vec::new(),
+        nav_is_list_stack: Vec::new(),
+        nav_selection_stack: Vec::new(),
         selected_property: 0,
         loaded_from_path: None,
 
         key_input: String::new(),
         value_input: String::new(),
+        editing_kind: EntryKind::Scalar,
+        editing_index: None,
         value_type: ValueType::Auto,
         currently_editing: None,
 
@@ -163,7 +198,7 @@ fn load_rows_from_path(path: &str) -> Result<Vec<String>> {
     read_root_rows(&doc)
 }
 
-fn create_file_with_props(path: &str, props: &[String]) -> Result<()> {
+fn create_file_with_props(path: &str, entries: &[RootEntry]) -> Result<()> {
     let mut doc = if std::path::Path::new(path).exists() {
         let bytes = std::fs::read(path)
             .with_context(|| format!("Failed to read existing Automerge file at {path}"))?;
@@ -173,9 +208,10 @@ fn create_file_with_props(path: &str, props: &[String]) -> Result<()> {
         AutoCommit::new()
     };
 
-    for prop in props {
-        let (key, value) = parse_property(prop)?;
-        put_root_value(&mut doc, &key, value)?;
+    sync_root_keys(&mut doc, entries)?;
+
+    for entry in entries {
+        put_root_entry(&mut doc, entry)?;
     }
 
     let bytes = doc.save();
@@ -183,40 +219,20 @@ fn create_file_with_props(path: &str, props: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn parse_property(raw: &str) -> Result<(String, PropValue)> {
-    let (key, value_raw) = raw
-        .split_once('=')
-        .with_context(|| format!("Invalid property '{raw}'. Expected key=value"))?;
+fn sync_root_keys(doc: &mut AutoCommit, entries: &[RootEntry]) -> Result<()> {
+    let desired_keys: HashSet<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();
+    let existing_keys: Vec<String> = doc
+        .map_range(ROOT, ..)
+        .map(|item| item.key.to_string())
+        .collect();
 
-    if key.is_empty() {
-        anyhow::bail!("Invalid property '{raw}'. Key cannot be empty");
+    for key in existing_keys {
+        if !desired_keys.contains(key.as_str()) {
+            doc.delete(ROOT, key.as_str())?;
+        }
     }
 
-    if let Some((type_hint, typed_value)) = value_raw.split_once(':') {
-        let value = parse_typed_value(type_hint, typed_value)
-            .with_context(|| format!("Invalid typed value in '{raw}'"))?;
-        return Ok((key.to_string(), value));
-    }
-
-    Ok((key.to_string(), infer_value(value_raw)))
-}
-
-fn parse_typed_value(type_hint: &str, raw: &str) -> Result<PropValue> {
-    match type_hint.to_ascii_lowercase().as_str() {
-        "str" | "string" => Ok(PropValue::Str(raw.to_string())),
-        "int" => Ok(PropValue::Int(raw.parse().context("int parse failed")?)),
-        "uint" => Ok(PropValue::Uint(raw.parse().context("uint parse failed")?)),
-        "f64" | "float" => Ok(PropValue::Float(raw.parse().context("float parse failed")?)),
-        "bool" | "boolean" => Ok(PropValue::Bool(parse_bool(raw)?)),
-        "null" => Ok(PropValue::Null),
-        "timestamp" => Ok(PropValue::Timestamp(
-            raw.parse().context("timestamp parse failed")?,
-        )),
-        "counter" => Ok(PropValue::Counter(
-            raw.parse().context("counter parse failed")?,
-        )),
-        other => anyhow::bail!("Unsupported type hint '{other}'"),
-    }
+    Ok(())
 }
 
 fn infer_value(raw: &str) -> PropValue {
@@ -269,6 +285,168 @@ fn put_root_value(doc: &mut AutoCommit, key: &str, value: PropValue) -> Result<(
         PropValue::Timestamp(v) => doc.put(ROOT, key, ScalarValue::Timestamp(v))?,
         PropValue::Counter(v) => doc.put(ROOT, key, ScalarValue::counter(v))?,
         PropValue::Str(v) => doc.put(ROOT, key, v)?,
+    }
+    Ok(())
+}
+
+fn put_root_entry(doc: &mut AutoCommit, entry: &RootEntry) -> Result<()> {
+    match &entry.value {
+        RootValue::Scalar(v) => put_root_value(doc, &entry.key, v.clone())?,
+        RootValue::Map(children) => {
+            let obj = doc
+                .put_object(ROOT, entry.key.as_str(), ObjType::Map)
+                .with_context(|| format!("Failed to create map '{}'", entry.key))?;
+            for child in children {
+                put_entry_in_map(doc, &obj, child)?;
+            }
+        }
+        RootValue::List(children) => {
+            let obj = doc
+                .put_object(ROOT, entry.key.as_str(), ObjType::List)
+                .with_context(|| format!("Failed to create list '{}'", entry.key))?;
+            for (idx, child) in children.iter().enumerate() {
+                put_entry_in_list(doc, &obj, idx, child)?;
+            }
+        }
+        RootValue::Text(_text) => {
+            let text_obj = doc
+                .put_object(ROOT, entry.key.as_str(), ObjType::Text)
+                .with_context(|| format!("Failed to create text '{}'", entry.key))?;
+            if let RootValue::Text(text) = &entry.value {
+                doc.splice_text(&text_obj, 0, 0, text)
+                    .with_context(|| format!("Failed to write text '{}'", entry.key))?;
+            }
+        }
+        RootValue::Table(children) => {
+            let obj = doc
+                .put_object(ROOT, entry.key.as_str(), ObjType::Table)
+                .with_context(|| format!("Failed to create table '{}'", entry.key))?;
+            for child in children {
+                put_entry_in_map(doc, &obj, child)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn put_entry_in_map(doc: &mut AutoCommit, parent: &automerge::ObjId, entry: &RootEntry) -> Result<()> {
+    match &entry.value {
+        RootValue::Scalar(v) => put_scalar_in_map(doc, parent, &entry.key, v.clone())?,
+        RootValue::Map(children) => {
+            let obj = doc
+                .put_object(parent, entry.key.as_str(), ObjType::Map)
+                .with_context(|| format!("Failed to create nested map '{}'", entry.key))?;
+            for child in children {
+                put_entry_in_map(doc, &obj, child)?;
+            }
+        }
+        RootValue::List(children) => {
+            let obj = doc
+                .put_object(parent, entry.key.as_str(), ObjType::List)
+                .with_context(|| format!("Failed to create nested list '{}'", entry.key))?;
+            for (idx, child) in children.iter().enumerate() {
+                put_entry_in_list(doc, &obj, idx, child)?;
+            }
+        }
+        RootValue::Text(text) => {
+            let text_obj = doc
+                .put_object(parent, entry.key.as_str(), ObjType::Text)
+                .with_context(|| format!("Failed to create nested text '{}'", entry.key))?;
+            doc.splice_text(&text_obj, 0, 0, text)
+                .with_context(|| format!("Failed to write nested text '{}'", entry.key))?;
+        }
+        RootValue::Table(children) => {
+            let obj = doc
+                .put_object(parent, entry.key.as_str(), ObjType::Table)
+                .with_context(|| format!("Failed to create nested table '{}'", entry.key))?;
+            for child in children {
+                put_entry_in_map(doc, &obj, child)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn put_entry_in_list(
+    doc: &mut AutoCommit,
+    parent: &automerge::ObjId,
+    index: usize,
+    entry: &RootEntry,
+) -> Result<()> {
+    match &entry.value {
+        RootValue::Scalar(v) => insert_scalar_in_list(doc, parent, index, v.clone())?,
+        RootValue::Map(children) => {
+            let obj = doc
+                .insert_object(parent, index, ObjType::Map)
+                .context("Failed to insert map into list")?;
+            for child in children {
+                put_entry_in_map(doc, &obj, child)?;
+            }
+        }
+        RootValue::List(children) => {
+            let obj = doc
+                .insert_object(parent, index, ObjType::List)
+                .context("Failed to insert list into list")?;
+            for (idx, child) in children.iter().enumerate() {
+                put_entry_in_list(doc, &obj, idx, child)?;
+            }
+        }
+        RootValue::Text(text) => {
+            let text_obj = doc
+                .insert_object(parent, index, ObjType::Text)
+                .context("Failed to insert text into list")?;
+            doc.splice_text(&text_obj, 0, 0, text)
+                .context("Failed to write text inserted into list")?;
+        }
+        RootValue::Table(children) => {
+            let obj = doc
+                .insert_object(parent, index, ObjType::Table)
+                .context("Failed to insert table into list")?;
+            for child in children {
+                put_entry_in_map(doc, &obj, child)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn put_scalar_in_map(
+    doc: &mut AutoCommit,
+    obj: &automerge::ObjId,
+    key: &str,
+    value: PropValue,
+) -> Result<()> {
+    match value {
+        PropValue::Null => doc.put(obj, key, ScalarValue::Null)?,
+        PropValue::Bool(v) => doc.put(obj, key, v)?,
+        PropValue::Int(v) => doc.put(obj, key, v)?,
+        PropValue::Uint(v) => doc.put(obj, key, v)?,
+        PropValue::Float(v) => doc.put(obj, key, v)?,
+        PropValue::Timestamp(v) => doc.put(obj, key, ScalarValue::Timestamp(v))?,
+        PropValue::Counter(v) => doc.put(obj, key, ScalarValue::counter(v))?,
+        PropValue::Str(v) => doc.put(obj, key, v)?,
+    }
+    Ok(())
+}
+
+fn insert_scalar_in_list(
+    doc: &mut AutoCommit,
+    obj: &automerge::ObjId,
+    index: usize,
+    value: PropValue,
+) -> Result<()> {
+    match value {
+        PropValue::Null => doc.insert(obj, index, ScalarValue::Null)?,
+        PropValue::Bool(v) => doc.insert(obj, index, v)?,
+        PropValue::Int(v) => doc.insert(obj, index, v)?,
+        PropValue::Uint(v) => doc.insert(obj, index, v)?,
+        PropValue::Float(v) => doc.insert(obj, index, v)?,
+        PropValue::Timestamp(v) => doc.insert(obj, index, ScalarValue::Timestamp(v))?,
+        PropValue::Counter(v) => doc.insert(obj, index, ScalarValue::counter(v))?,
+        PropValue::Str(v) => doc.insert(obj, index, v)?,
     }
     Ok(())
 }
@@ -331,22 +509,29 @@ fn handle_main_keys(app: &mut App, code: KeyCode) {
         KeyCode::Char('e') => app.start_new_pair_editing(),
         KeyCode::Enter => app.start_edit_selected_pair(),
         KeyCode::Delete => app.remove_selected_property(),
+        KeyCode::Char('b') => app.navigate_up_level(),
         KeyCode::Up => {
             app.selected_property = app.selected_property.saturating_sub(1);
         }
         KeyCode::Down => {
-            if !app.properties.is_empty() {
-                let max = app.properties.len().saturating_sub(1);
+            if app.current_entries().is_some_and(|entries| !entries.is_empty()) {
+                let max = app.current_entries().map(|entries| entries.len().saturating_sub(1)).unwrap_or(0);
                 app.selected_property = (app.selected_property + 1).min(max);
             }
         }
         KeyCode::Backspace => {
-            app.path_input.pop();
-            app.loaded_from_path = None;
+            if !app.nav_path.is_empty() {
+                app.navigate_up_level();
+            } else {
+                app.path_input.pop();
+                app.loaded_from_path = None;
+            }
         }
         KeyCode::Char(ch) => {
-            app.path_input.push(ch);
-            app.loaded_from_path = None;
+            if app.nav_path.is_empty() {
+                app.path_input.push(ch);
+                app.loaded_from_path = None;
+            }
         }
         _ => {}
     }
@@ -357,12 +542,22 @@ fn handle_editing_keys(app: &mut App, code: KeyCode) {
         KeyCode::Esc => {
             app.current_screen = CurrentScreen::Main;
             app.currently_editing = None;
+            app.editing_index = None;
+            app.editing_kind = EntryKind::Scalar;
             app.status = String::from("Editing canceled");
         }
         KeyCode::Tab => app.toggle_editing_field(),
         KeyCode::Enter => {
             if matches!(app.currently_editing, Some(EditingField::Key)) {
-                app.currently_editing = Some(EditingField::Type);
+                app.currently_editing = Some(EditingField::Kind);
+            } else if matches!(app.currently_editing, Some(EditingField::Kind)) {
+                if app.editing_kind == EntryKind::Scalar {
+                    app.currently_editing = Some(EditingField::Type);
+                } else if app.editing_kind == EntryKind::Text {
+                    app.currently_editing = Some(EditingField::Value);
+                } else {
+                    app.commit_current_pair();
+                }
             } else if matches!(app.currently_editing, Some(EditingField::Type)) {
                 app.currently_editing = Some(EditingField::Value);
             } else {
@@ -372,11 +567,15 @@ fn handle_editing_keys(app: &mut App, code: KeyCode) {
         KeyCode::Left => {
             if matches!(app.currently_editing, Some(EditingField::Type)) {
                 app.step_value_type(-1);
+            } else if matches!(app.currently_editing, Some(EditingField::Kind)) {
+                app.step_editing_kind(-1);
             }
         }
         KeyCode::Right => {
             if matches!(app.currently_editing, Some(EditingField::Type)) {
                 app.step_value_type(1);
+            } else if matches!(app.currently_editing, Some(EditingField::Kind)) {
+                app.step_editing_kind(1);
             }
         }
         KeyCode::Backspace => match app.currently_editing {
@@ -386,12 +585,24 @@ fn handle_editing_keys(app: &mut App, code: KeyCode) {
             Some(EditingField::Value) => {
                 app.value_input.pop();
             }
+            Some(EditingField::Kind) => {}
             Some(EditingField::Type) => {}
             None => {}
         },
         KeyCode::Char(ch) => match app.currently_editing {
             Some(EditingField::Key) => app.key_input.push(ch),
             Some(EditingField::Value) => app.value_input.push(ch),
+            Some(EditingField::Kind) => {
+                if ch == 's' || ch == 'S' {
+                    app.editing_kind = EntryKind::Scalar;
+                } else if ch == 't' || ch == 'T' {
+                    app.editing_kind = EntryKind::Text;
+                } else if ch == 'm' || ch == 'M' {
+                    app.editing_kind = EntryKind::Map;
+                } else if ch == 'l' || ch == 'L' {
+                    app.editing_kind = EntryKind::List;
+                }
+            }
             Some(EditingField::Type) => {
                 if ch == 'a' || ch == 'A' {
                     app.value_type = ValueType::Auto;
@@ -419,58 +630,39 @@ fn handle_editing_keys(app: &mut App, code: KeyCode) {
     }
 }
 
-fn detect_editor_value_type(raw_value: &str) -> (ValueType, String) {
-    if raw_value.eq_ignore_ascii_case("null") {
-        return (ValueType::Null, String::new());
-    }
-
-    if let Some((hint, typed)) = raw_value.split_once(':') {
-        if let Some(value_type) = ValueType::from_type_hint(hint) {
-            if value_type == ValueType::Null {
-                return (ValueType::Null, String::new());
-            }
-            return (value_type, typed.to_string());
-        }
-    }
-
-    (ValueType::Auto, raw_value.to_string())
-}
-
-fn build_property_string(key: &str, value_input: &str, value_type: ValueType) -> Result<String> {
+fn build_prop_value(value_input: &str, value_type: ValueType) -> Result<PropValue> {
     let raw = value_input.trim();
 
-    let pair = match value_type {
-        ValueType::Auto => format!("{key}={raw}"),
-        ValueType::Str => format!("{key}=str:{raw}"),
-        ValueType::Int => {
-            raw.parse::<i64>().context("Expected int")?;
-            format!("{key}=int:{raw}")
-        }
-        ValueType::Uint => {
-            raw.parse::<u64>().context("Expected uint")?;
-            format!("{key}=uint:{raw}")
-        }
-        ValueType::F64 => {
-            raw.parse::<f64>().context("Expected f64")?;
-            format!("{key}=f64:{raw}")
-        }
-        ValueType::Bool => {
-            parse_bool(raw).context("Expected bool (true/false)")?;
-            format!("{key}=bool:{raw}")
-        }
-        ValueType::Null => format!("{key}=null"),
+    let value = match value_type {
+        ValueType::Auto => infer_value(raw),
+        ValueType::Str => PropValue::Str(raw.to_string()),
+        ValueType::Int => PropValue::Int(raw.parse::<i64>().context("Expected int")?),
+        ValueType::Uint => PropValue::Uint(raw.parse::<u64>().context("Expected uint")?),
+        ValueType::F64 => PropValue::Float(raw.parse::<f64>().context("Expected f64")?),
+        ValueType::Bool => PropValue::Bool(parse_bool(raw).context("Expected bool (true/false)")?),
+        ValueType::Null => PropValue::Null,
         ValueType::Timestamp => {
-            raw.parse::<i64>().context("Expected timestamp as i64")?;
-            format!("{key}=timestamp:{raw}")
+            PropValue::Timestamp(raw.parse::<i64>().context("Expected timestamp as i64")?)
         }
         ValueType::Counter => {
-            raw.parse::<i64>().context("Expected counter as i64")?;
-            format!("{key}=counter:{raw}")
+            PropValue::Counter(raw.parse::<i64>().context("Expected counter as i64")?)
         }
     };
 
-    parse_property(&pair).context("Resulting key/value is not valid")?;
-    Ok(pair)
+    Ok(value)
+}
+
+fn prop_value_to_editor(value: &PropValue) -> (ValueType, String) {
+    match value {
+        PropValue::Null => (ValueType::Null, String::new()),
+        PropValue::Bool(v) => (ValueType::Bool, v.to_string()),
+        PropValue::Int(v) => (ValueType::Int, v.to_string()),
+        PropValue::Uint(v) => (ValueType::Uint, v.to_string()),
+        PropValue::Float(v) => (ValueType::F64, v.to_string()),
+        PropValue::Timestamp(v) => (ValueType::Timestamp, v.to_string()),
+        PropValue::Counter(v) => (ValueType::Counter, v.to_string()),
+        PropValue::Str(v) => (ValueType::Str, v.clone()),
+    }
 }
 
 fn handle_inspect_keys(app: &mut App, code: KeyCode) {
@@ -499,6 +691,27 @@ fn handle_exit_keys(app: &mut App, code: KeyCode) {
 }
 
 impl App {
+    fn current_entries(&self) -> Option<&Vec<RootEntry>> {
+        entries_at_path(&self.entries, &self.nav_path)
+    }
+
+    fn current_entries_mut(&mut self) -> Option<&mut Vec<RootEntry>> {
+        let path = self.nav_path.clone();
+        entries_mut_at_path(&mut self.entries, &path)
+    }
+
+    fn in_list_level(&self) -> bool {
+        self.nav_is_list_stack.last().copied().unwrap_or(false)
+    }
+
+    fn navigate_up_level(&mut self) {
+        if self.nav_path.pop().is_some() {
+            self.nav_is_list_stack.pop();
+            self.selected_property = self.nav_selection_stack.pop().unwrap_or(0);
+            self.status = String::from("Moved up one level");
+        }
+    }
+
     fn enter_exit_prompt(&mut self) {
         self.previous_screen = self.current_screen;
         self.current_screen = CurrentScreen::Exiting;
@@ -507,37 +720,118 @@ impl App {
     fn start_new_pair_editing(&mut self) {
         self.key_input.clear();
         self.value_input.clear();
+        self.editing_kind = EntryKind::Scalar;
+        self.editing_index = None;
         self.value_type = ValueType::Auto;
-        self.currently_editing = Some(EditingField::Key);
+        self.currently_editing = if self.in_list_level() {
+            Some(EditingField::Kind)
+        } else {
+            Some(EditingField::Key)
+        };
         self.current_screen = CurrentScreen::Editing;
     }
 
     fn start_edit_selected_pair(&mut self) {
-        let Some(prop) = self.properties.get(self.selected_property).cloned() else {
+        let Some(entry) = self
+            .current_entries()
+            .and_then(|entries| entries.get(self.selected_property))
+            .cloned()
+        else {
             self.status = String::from("No property selected");
             return;
         };
 
-        let Some((key, value)) = split_property(&prop) else {
-            self.status = String::from("Selected property is invalid");
-            return;
-        };
-
-        self.key_input = key.to_string();
-        let (detected_type, editor_value) = detect_editor_value_type(value);
-        self.value_type = detected_type;
-        self.value_input = editor_value;
-        self.currently_editing = Some(EditingField::Value);
-        self.current_screen = CurrentScreen::Editing;
+        self.key_input = entry.key.clone();
+        match entry.value {
+            RootValue::Scalar(value) => {
+                let (detected_type, editor_value) = prop_value_to_editor(&value);
+                self.editing_kind = EntryKind::Scalar;
+                self.editing_index = Some(self.selected_property);
+                self.value_type = detected_type;
+                self.value_input = editor_value;
+                self.currently_editing = if self.in_list_level() {
+                    Some(EditingField::Kind)
+                } else {
+                    Some(EditingField::Value)
+                };
+                self.current_screen = CurrentScreen::Editing;
+            }
+            RootValue::Text(text) => {
+                self.editing_kind = EntryKind::Text;
+                self.editing_index = Some(self.selected_property);
+                self.value_type = ValueType::Str;
+                self.value_input = text;
+                self.currently_editing = if self.in_list_level() {
+                    Some(EditingField::Kind)
+                } else {
+                    Some(EditingField::Value)
+                };
+                self.current_screen = CurrentScreen::Editing;
+            }
+            RootValue::Map(_) | RootValue::Table(_) => {
+                self.nav_selection_stack.push(self.selected_property);
+                self.nav_path.push(entry.key.clone());
+                self.nav_is_list_stack.push(false);
+                self.selected_property = 0;
+                self.status = String::from("Drilled into map/table");
+            }
+            RootValue::List(_) => {
+                self.nav_selection_stack.push(self.selected_property);
+                self.nav_path.push(entry.key.clone());
+                self.nav_is_list_stack.push(true);
+                self.selected_property = 0;
+                self.status = String::from("Drilled into list");
+            }
+        }
     }
 
     fn toggle_editing_field(&mut self) {
+        let in_list = self.in_list_level();
         self.currently_editing = match self.currently_editing {
-            Some(EditingField::Key) => Some(EditingField::Type),
+            Some(EditingField::Key) => Some(EditingField::Kind),
+            Some(EditingField::Kind) => {
+                if self.editing_kind == EntryKind::Scalar {
+                    Some(EditingField::Type)
+                } else if self.editing_kind == EntryKind::Text {
+                    Some(EditingField::Value)
+                } else if in_list {
+                    Some(EditingField::Kind)
+                } else {
+                    Some(EditingField::Key)
+                }
+            }
             Some(EditingField::Type) => Some(EditingField::Value),
-            Some(EditingField::Value) => Some(EditingField::Key),
-            None => Some(EditingField::Key),
+            Some(EditingField::Value) => {
+                if in_list {
+                    Some(EditingField::Kind)
+                } else {
+                    Some(EditingField::Key)
+                }
+            }
+            None => {
+                if in_list {
+                    Some(EditingField::Kind)
+                } else {
+                    Some(EditingField::Key)
+                }
+            }
         };
+    }
+
+    fn step_editing_kind(&mut self, delta: isize) {
+        let current_idx = EntryKind::ALL
+            .iter()
+            .position(|k| *k == self.editing_kind)
+            .unwrap_or(0);
+        let len = EntryKind::ALL.len() as isize;
+        let mut next = current_idx as isize + delta;
+        if next < 0 {
+            next = len - 1;
+        }
+        if next >= len {
+            next = 0;
+        }
+        self.editing_kind = EntryKind::ALL[next as usize];
     }
 
     fn step_value_type(&mut self, delta: isize) {
@@ -557,46 +851,138 @@ impl App {
     }
 
     fn commit_current_pair(&mut self) {
-        let key = self.key_input.trim();
-        if key.is_empty() {
+        let is_list_level = self.in_list_level();
+        let key = self.key_input.trim().to_string();
+
+        let new_value = match self.editing_kind {
+            EntryKind::Scalar => match build_prop_value(&self.value_input, self.value_type) {
+                Ok(value) => RootValue::Scalar(value),
+                Err(err) => {
+                    self.status = format!("Validation failed: {err}");
+                    return;
+                }
+            },
+            EntryKind::Text => RootValue::Text(self.value_input.clone()),
+            EntryKind::Map => RootValue::Map(Vec::new()),
+            EntryKind::List => RootValue::List(Vec::new()),
+        };
+
+        if !is_list_level && key.is_empty() {
             self.status = String::from("Key cannot be empty");
             return;
         }
 
-        let pair = match build_property_string(key, &self.value_input, self.value_type) {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.status = format!("Validation failed: {err}");
-                return;
+        let edit_index = self.editing_index;
+        let selected_property = self.selected_property;
+
+        let Some(entries) = self.current_entries_mut() else {
+            self.status = String::from("Could not access current level");
+            return;
+        };
+
+        let (final_key, final_idx, action_word) = if is_list_level {
+            if let Some(idx) = edit_index {
+                if idx >= entries.len() {
+                    self.status = String::from("Selected list item no longer exists");
+                    return;
+                }
+                entries[idx].value = new_value;
+                (String::new(), idx, "Updated")
+            } else {
+                let insert_idx = if entries.is_empty() {
+                    0
+                } else {
+                    (selected_property + 1).min(entries.len())
+                };
+                entries.insert(
+                    insert_idx,
+                    RootEntry {
+                        key: String::new(),
+                        value: new_value,
+                    },
+                );
+                (String::new(), insert_idx, "Inserted")
+            }
+        } else {
+            if let Some(idx) = edit_index {
+                if idx >= entries.len() {
+                    self.status = String::from("Selected map entry no longer exists");
+                    return;
+                }
+
+                if let Some(dup_idx) = entries
+                    .iter()
+                    .enumerate()
+                    .find(|(i, e)| *i != idx && e.key == key)
+                    .map(|(i, _)| i)
+                {
+                    entries[dup_idx] = RootEntry {
+                        key: key.clone(),
+                        value: new_value,
+                    };
+                    entries.remove(idx);
+                    (key.clone(), dup_idx, "Updated")
+                } else {
+                    entries[idx] = RootEntry {
+                        key: key.clone(),
+                        value: new_value,
+                    };
+                    (key.clone(), idx, "Updated")
+                }
+            } else if let Some(idx) = entries.iter().position(|e| e.key == key) {
+                entries[idx] = RootEntry {
+                    key: key.clone(),
+                    value: new_value,
+                };
+                (key.clone(), idx, "Updated")
+            } else {
+                entries.push(RootEntry {
+                    key: key.clone(),
+                    value: new_value,
+                });
+                (key.clone(), entries.len().saturating_sub(1), "Added")
             }
         };
 
-        if let Some(idx) = self.properties.iter().position(|p| property_key(p) == key) {
-            self.properties[idx] = pair;
-            self.selected_property = idx;
-            self.status = format!("Updated property '{key}'");
+        if is_list_level {
+            normalize_list_keys(entries);
+        }
+
+        self.selected_property = final_idx;
+        if is_list_level {
+            self.status = format!("{action_word} list item at index {final_idx}");
         } else {
-            self.properties.push(pair);
-            self.selected_property = self.properties.len().saturating_sub(1);
-            self.status = format!("Added property '{key}'");
+            self.status = format!("{action_word} property '{final_key}'");
         }
 
         self.key_input.clear();
         self.value_input.clear();
+        self.editing_kind = EntryKind::Scalar;
+        self.editing_index = None;
         self.currently_editing = None;
         self.loaded_from_path = None;
         self.current_screen = CurrentScreen::Main;
     }
 
     fn remove_selected_property(&mut self) {
-        if self.properties.is_empty() {
+        let is_list_level = self.in_list_level();
+        let selected = self.selected_property;
+        let Some(entries) = self.current_entries_mut() else {
+            self.status = String::from("Could not access current level");
+            return;
+        };
+
+        if entries.is_empty() {
             self.status = String::from("No property to remove");
             return;
         }
 
-        let idx = self.selected_property.min(self.properties.len() - 1);
-        let removed_key = property_key(&self.properties[idx]).to_string();
-        self.properties.remove(idx);
+        let idx = selected.min(entries.len() - 1);
+        let removed_key = entries[idx].key.clone();
+        entries.remove(idx);
+        if is_list_level {
+            normalize_list_keys(entries);
+        }
         if self.selected_property > 0 {
             self.selected_property -= 1;
         }
@@ -612,14 +998,17 @@ impl App {
         }
 
         match load_editable_properties_from_path(path) {
-            Ok((properties, skipped)) => {
-                self.properties = properties;
-                self.selected_property = self.properties.len().saturating_sub(1);
+            Ok((entries, skipped)) => {
+                self.entries = entries;
+                self.nav_path.clear();
+                self.nav_is_list_stack.clear();
+                self.nav_selection_stack.clear();
+                self.selected_property = self.entries.len().saturating_sub(1);
                 self.loaded_from_path = Some(path.to_string());
                 self.status = if skipped > 0 {
-                    format!("Loaded {} properties ({skipped} unsupported skipped)", self.properties.len())
+                    format!("Loaded {} entries ({skipped} unsupported skipped)", self.entries.len())
                 } else {
-                    format!("Loaded {} properties", self.properties.len())
+                    format!("Loaded {} entries", self.entries.len())
                 };
             }
             Err(err) => {
@@ -635,10 +1024,10 @@ impl App {
             return;
         }
 
-        match create_file_with_props(path, &self.properties) {
+        match create_file_with_props(path, &self.entries) {
             Ok(()) => {
                 self.loaded_from_path = Some(path.to_string());
-                self.status = format!("Saved {} properties", self.properties.len());
+                self.status = format!("Saved {} entries", self.entries.len());
             }
             Err(err) => {
                 self.status = format!("Save failed: {err}");
@@ -653,7 +1042,7 @@ impl App {
             return;
         }
 
-        if let Err(err) = create_file_with_props(&path, &self.properties) {
+        if let Err(err) = create_file_with_props(&path, &self.entries) {
             self.status = format!("Could not apply staged properties: {err}");
             return;
         }
@@ -672,7 +1061,7 @@ impl App {
     }
 }
 
-fn load_editable_properties_from_path(path: &str) -> Result<(Vec<String>, usize)> {
+fn load_editable_properties_from_path(path: &str) -> Result<(Vec<RootEntry>, usize)> {
     if !std::path::Path::new(path).exists() {
         return Ok((Vec::new(), 0));
     }
@@ -682,42 +1071,150 @@ fn load_editable_properties_from_path(path: &str) -> Result<(Vec<String>, usize)
     let doc = Automerge::load(&bytes)
         .with_context(|| format!("Failed to decode Automerge file at {path}"))?;
 
-    let mut properties = Vec::new();
+    Ok(load_map_entries(&doc, &ROOT))
+}
+
+fn load_map_entries(doc: &Automerge, obj: &automerge::ObjId) -> (Vec<RootEntry>, usize) {
+    let mut entries = Vec::new();
     let mut skipped = 0usize;
 
-    for entry in doc.map_range(ROOT, ..) {
-        let key = entry.key.to_string();
-        match entry.value.into_value() {
-            Value::Object(_) => skipped += 1,
-            Value::Scalar(scalar) => {
-                if let Some(prop) = scalar_to_editable_property(&key, scalar.into_owned()) {
-                    properties.push(prop);
-                } else {
-                    skipped += 1;
-                }
-            }
+    for item in doc.map_range(obj, ..) {
+        let key = item.key.to_string();
+        let id = item.id();
+        let (value, item_skipped) = load_value_from_doc(doc, item.value.into_value(), id);
+        skipped += item_skipped;
+        if let Some(value) = value {
+            entries.push(RootEntry { key, value });
         }
     }
 
-    properties.sort();
-    Ok((properties, skipped))
+    entries.sort_by(|a, b| a.key.cmp(&b.key));
+    (entries, skipped)
 }
 
-fn scalar_to_editable_property(key: &str, value: ScalarValue) -> Option<String> {
+fn load_list_entries(doc: &Automerge, obj: &automerge::ObjId) -> (Vec<RootEntry>, usize) {
+    let mut entries = Vec::new();
+    let mut skipped = 0usize;
+
+    for item in doc.list_range(obj, ..) {
+        let key = format!("[{}]", item.index);
+        let id = item.id();
+        let (value, item_skipped) = load_value_from_doc(doc, item.value.into_value(), id);
+        skipped += item_skipped;
+        if let Some(value) = value {
+            entries.push(RootEntry { key, value });
+        }
+    }
+
+    (entries, skipped)
+}
+
+fn load_value_from_doc(
+    doc: &Automerge,
+    value: Value<'_>,
+    id: automerge::ObjId,
+) -> (Option<RootValue>, usize) {
     match value {
-        ScalarValue::Null => Some(format!("{key}=null")),
-        ScalarValue::Boolean(v) => Some(format!("{key}={v}")),
+        Value::Scalar(scalar) => {
+            let converted = scalar_to_root_value(scalar.into_owned());
+            let skipped = usize::from(converted.is_none());
+            (converted.map(RootValue::Scalar), skipped)
+        }
+        Value::Object(obj_type) => match obj_type {
+            ObjType::Map => {
+                let (children, skipped) = load_map_entries(doc, &id);
+                (Some(RootValue::Map(children)), skipped)
+            }
+            ObjType::Table => {
+                let (children, skipped) = load_map_entries(doc, &id);
+                (Some(RootValue::Table(children)), skipped)
+            }
+            ObjType::List => {
+                let (children, skipped) = load_list_entries(doc, &id);
+                (Some(RootValue::List(children)), skipped)
+            }
+            ObjType::Text => {
+                let text = doc.text(&id).unwrap_or_default();
+                (Some(RootValue::Text(text)), 0)
+            }
+        },
+    }
+}
+
+fn scalar_to_root_value(value: ScalarValue) -> Option<PropValue> {
+    match value {
+        ScalarValue::Null => Some(PropValue::Null),
+        ScalarValue::Boolean(v) => Some(PropValue::Bool(v)),
         ScalarValue::Bytes(_) => None,
         ScalarValue::Counter(v) => {
             let n: i64 = v.into();
-            Some(format!("{key}=counter:{n}"))
+            Some(PropValue::Counter(n))
         }
-        ScalarValue::F64(v) => Some(format!("{key}=f64:{v}")),
-        ScalarValue::Int(v) => Some(format!("{key}={v}")),
-        ScalarValue::Str(v) => Some(format!("{key}=str:{v}")),
-        ScalarValue::Timestamp(v) => Some(format!("{key}=timestamp:{v}")),
-        ScalarValue::Uint(v) => Some(format!("{key}=uint:{v}")),
+        ScalarValue::F64(v) => Some(PropValue::Float(v)),
+        ScalarValue::Int(v) => Some(PropValue::Int(v)),
+        ScalarValue::Str(v) => Some(PropValue::Str(v.to_string())),
+        ScalarValue::Timestamp(v) => Some(PropValue::Timestamp(v)),
+        ScalarValue::Uint(v) => Some(PropValue::Uint(v)),
         ScalarValue::Unknown { .. } => None,
+    }
+}
+
+fn root_entry_display(entry: &RootEntry) -> String {
+    let value_text = match &entry.value {
+        RootValue::Scalar(v) => match v {
+            PropValue::Null => "null".to_string(),
+            PropValue::Bool(v) => v.to_string(),
+            PropValue::Int(v) => format!("int:{v}"),
+            PropValue::Uint(v) => format!("uint:{v}"),
+            PropValue::Float(v) => format!("f64:{v}"),
+            PropValue::Timestamp(v) => format!("timestamp:{v}"),
+            PropValue::Counter(v) => format!("counter:{v}"),
+            PropValue::Str(v) => format!("str:{v}"),
+        },
+        RootValue::Map(children) => format!("<Map:{}>", children.len()),
+        RootValue::List(children) => format!("<List:{}>", children.len()),
+        RootValue::Text(text) => format!("<Text:{} chars>", text.len()),
+        RootValue::Table(children) => format!("<Table:{}>", children.len()),
+    };
+    format!("{}={}", entry.key, value_text)
+}
+
+fn entries_at_path<'a>(entries: &'a Vec<RootEntry>, path: &[String]) -> Option<&'a Vec<RootEntry>> {
+    if path.is_empty() {
+        return Some(entries);
+    }
+
+    let (head, tail) = path.split_first()?;
+    let entry = entries.iter().find(|e| &e.key == head)?;
+    match &entry.value {
+        RootValue::Map(children) | RootValue::List(children) | RootValue::Table(children) => {
+            entries_at_path(children, tail)
+        }
+        _ => None,
+    }
+}
+
+fn entries_mut_at_path<'a>(
+    entries: &'a mut Vec<RootEntry>,
+    path: &[String],
+) -> Option<&'a mut Vec<RootEntry>> {
+    if path.is_empty() {
+        return Some(entries);
+    }
+
+    let (head, tail) = path.split_first()?;
+    let entry = entries.iter_mut().find(|e| &e.key == head)?;
+    match &mut entry.value {
+        RootValue::Map(children) | RootValue::List(children) | RootValue::Table(children) => {
+            entries_mut_at_path(children, tail)
+        }
+        _ => None,
+    }
+}
+
+fn normalize_list_keys(entries: &mut [RootEntry]) {
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        entry.key = format!("[{idx}]");
     }
 }
 
@@ -746,20 +1243,30 @@ fn render_main(area: Rect, frame: &mut ratatui::Frame, app: &App) {
         .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(3)])
         .split(area);
 
+    let breadcrumb = if app.nav_path.is_empty() {
+        "root".to_string()
+    } else {
+        format!("root/{}", app.nav_path.join("/"))
+    };
+
     let title = Paragraph::new(Line::from(vec![
         Span::styled("Automerge Editor", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
         Span::raw(" | Path: "),
         Span::styled(app.path_input.as_str(), Style::default().fg(Color::Yellow)),
+        Span::raw(" | Level: "),
+        Span::styled(breadcrumb, Style::default().fg(Color::Cyan)),
     ]))
     .block(Block::default().borders(Borders::ALL));
     frame.render_widget(title, chunks[0]);
 
-    let list_items: Vec<ListItem<'_>> = if app.properties.is_empty() {
+    let entries = app.current_entries();
+    let list_items: Vec<ListItem<'_>> = if entries.is_none() || entries.is_some_and(|e| e.is_empty()) {
         vec![ListItem::new(Line::from("(no properties yet)"))]
     } else {
-        app.properties
+        entries
+            .unwrap_or(&app.entries)
             .iter()
-            .map(|p| ListItem::new(Line::from(p.as_str())))
+            .map(|entry| ListItem::new(Line::from(root_entry_display(entry))))
             .collect()
     };
 
@@ -769,8 +1276,10 @@ fn render_main(area: Rect, frame: &mut ratatui::Frame, app: &App) {
         .highlight_symbol("> ");
 
     let mut list_state = ListState::default();
-    if !app.properties.is_empty() {
-        list_state.select(Some(app.selected_property.min(app.properties.len() - 1)));
+    if let Some(entries) = entries {
+        if !entries.is_empty() {
+            list_state.select(Some(app.selected_property.min(entries.len() - 1)));
+        }
     }
     frame.render_stateful_widget(list, chunks[1], &mut list_state);
 
@@ -788,7 +1297,7 @@ fn render_main(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     frame.render_widget(mode_footer, footer_chunks[0]);
 
     let hint_line = Line::from(vec![Span::styled(
-        "q:quit e:new Enter:edit del:remove s:save r:reload i:inspect",
+        "q:quit e:new Enter:edit/drill del:remove b:up s:save r:reload i:inspect",
         Style::default().fg(Color::LightRed),
     )]);
     let key_footer = Paragraph::new(hint_line).block(Block::default().borders(Borders::ALL));
@@ -868,17 +1377,26 @@ fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
             Constraint::Length(3),
             Constraint::Length(3),
             Constraint::Length(3),
+            Constraint::Length(3),
             Constraint::Length(2),
         ])
         .split(popup_area);
 
-    let mut key_block = Block::default().title("Key").borders(Borders::ALL);
+    let mut key_block = Block::default()
+        .title(if app.in_list_level() { "Key (auto index)" } else { "Key" })
+        .borders(Borders::ALL);
+    let mut kind_block = Block::default().title("Kind").borders(Borders::ALL);
     let mut type_block = Block::default().title("Type").borders(Borders::ALL);
     let mut value_block = Block::default().title("Value").borders(Borders::ALL);
     let active_style = Style::default().bg(Color::LightYellow).fg(Color::Black);
 
+    if app.in_list_level() {
+        key_block = key_block.style(Style::default().fg(Color::DarkGray));
+    }
+
     match app.currently_editing {
         Some(EditingField::Key) => key_block = key_block.style(active_style),
+        Some(EditingField::Kind) => kind_block = kind_block.style(active_style),
         Some(EditingField::Type) => type_block = type_block.style(active_style),
         Some(EditingField::Value) => value_block = value_block.style(active_style),
         None => {}
@@ -887,16 +1405,29 @@ fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     let key_paragraph = Paragraph::new(app.key_input.as_str()).block(key_block);
     frame.render_widget(key_paragraph, popup_chunks[0]);
 
-    let type_paragraph = Paragraph::new(format!("< {} >   (Left/Right)", app.value_type.as_str()))
-        .block(type_block);
-    frame.render_widget(type_paragraph, popup_chunks[1]);
+    let kind_paragraph = Paragraph::new(format!("< {} >   (Left/Right, s/t/m/l)", app.editing_kind.as_str()))
+        .block(kind_block);
+    frame.render_widget(kind_paragraph, popup_chunks[1]);
 
-    let value_paragraph = Paragraph::new(app.value_input.as_str()).block(value_block);
-    frame.render_widget(value_paragraph, popup_chunks[2]);
+    let type_text = if app.editing_kind == EntryKind::Scalar {
+        format!("< {} >   (Left/Right)", app.value_type.as_str())
+    } else {
+        String::from("(scalar only)")
+    };
+    let type_paragraph = Paragraph::new(type_text).block(type_block);
+    frame.render_widget(type_paragraph, popup_chunks[2]);
 
-    let help = Paragraph::new("Tab: switch field | Enter: next/save | Left/Right: type | Esc: cancel")
+    let value_text = if app.editing_kind == EntryKind::Scalar || app.editing_kind == EntryKind::Text {
+        app.value_input.clone()
+    } else {
+        String::from("(not used for map/list)")
+    };
+    let value_paragraph = Paragraph::new(value_text).block(value_block);
+    frame.render_widget(value_paragraph, popup_chunks[3]);
+
+    let help = Paragraph::new("Tab: switch field | Enter: next/save | Left/Right: kind/type | Esc: cancel")
         .block(Block::default().borders(Borders::ALL));
-    frame.render_widget(help, popup_chunks[3]);
+    frame.render_widget(help, popup_chunks[4]);
 }
 
 fn render_exit_popup(area: Rect, frame: &mut ratatui::Frame) {
@@ -927,14 +1458,6 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
-}
-
-fn split_property(prop: &str) -> Option<(&str, &str)> {
-    prop.split_once('=')
-}
-
-fn property_key(prop: &str) -> &str {
-    split_property(prop).map(|(k, _)| k).unwrap_or("")
 }
 
 fn read_root_rows(doc: &Automerge) -> Result<Vec<String>> {
