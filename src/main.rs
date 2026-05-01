@@ -10,56 +10,41 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScree
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Terminal;
 
-struct InspectState {
-    rows: Vec<String>,
-    scroll: u16,
-    path: String,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CurrentScreen {
+    Main,
+    Editing,
+    Inspect,
+    Exiting,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SetupMode {
-    Inspect,
-    Create,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SetupFocus {
-    Mode,
-    Path,
-    Property,
-}
-
-struct SetupState {
-    mode: SetupMode,
-    focus: SetupFocus,
-    path_input: String,
-    property_input: String,
-    properties: Vec<String>,
-    selected_property: usize,
-    loaded_from_path: Option<String>,
-    status: String,
-}
-
-enum AppView {
-    Setup,
-    Inspect,
-}
-
-enum UiAction {
-    None,
-    Quit,
-    ShowSetup,
-    ShowInspect(InspectState),
+enum EditingField {
+    Key,
+    Value,
 }
 
 struct App {
-    view: AppView,
-    setup: SetupState,
-    inspect: Option<InspectState>,
+    current_screen: CurrentScreen,
+    previous_screen: CurrentScreen,
+
+    path_input: String,
+    properties: Vec<String>,
+    selected_property: usize,
+    loaded_from_path: Option<String>,
+
+    key_input: String,
+    value_input: String,
+    currently_editing: Option<EditingField>,
+
+    inspect_rows: Vec<String>,
+    inspect_scroll: u16,
+
+    status: String,
     should_quit: bool,
 }
 
@@ -78,47 +63,29 @@ fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let initial_path = parse_initial_path(&args);
 
-    let mut setup = SetupState {
-        mode: SetupMode::Inspect,
-        focus: SetupFocus::Path,
-        path_input: initial_path.clone().unwrap_or_default(),
-        property_input: String::new(),
+    let mut app = App {
+        current_screen: CurrentScreen::Main,
+        previous_screen: CurrentScreen::Main,
+
+        path_input: initial_path.unwrap_or_default(),
         properties: Vec::new(),
         selected_property: 0,
         loaded_from_path: None,
-        status: String::from("Tab to switch field, Ctrl+S to run, q to quit"),
-    };
 
-    if let Some(path) = initial_path {
-        match load_editable_properties_from_path(&path) {
-            Ok((properties, skipped)) => {
-                setup.properties = properties;
-                setup.selected_property = setup.properties.len().saturating_sub(1);
-                setup.loaded_from_path = Some(path);
-                setup.status = if skipped > 0 {
-                    format!(
-                        "Loaded {} properties from startup file ({skipped} unsupported root values skipped)",
-                        setup.properties.len()
-                    )
-                } else {
-                    format!(
-                        "Loaded {} properties from startup file",
-                        setup.properties.len()
-                    )
-                };
-            }
-            Err(err) => {
-                setup.status = format!("Could not preload startup file properties: {err}");
-            }
-        }
-    }
+        key_input: String::new(),
+        value_input: String::new(),
+        currently_editing: None,
 
-    let mut app = App {
-        view: AppView::Setup,
-        setup,
-        inspect: None,
+        inspect_rows: Vec::new(),
+        inspect_scroll: 0,
+
+        status: String::from("r: reload  e: new pair  Enter: edit selected  s: save  i: inspect"),
         should_quit: false,
     };
+
+    if !app.path_input.is_empty() {
+        app.reload_properties_from_disk();
+    }
 
     run_tui(&mut app)
 }
@@ -283,183 +250,256 @@ fn run_tui_loop(
 }
 
 fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<()> {
-    let action = match app.view {
-        AppView::Setup => handle_setup_keys(&mut app.setup, code, modifiers)?,
-        AppView::Inspect => {
-            if let Some(inspect) = app.inspect.as_mut() {
-                handle_inspect_keys(inspect, code)
-            } else {
-                UiAction::ShowSetup
-            }
-        }
-    };
+    match app.current_screen {
+        CurrentScreen::Main => handle_main_keys(app, code),
+        CurrentScreen::Editing => handle_editing_keys(app, code),
+        CurrentScreen::Inspect => handle_inspect_keys(app, code),
+        CurrentScreen::Exiting => handle_exit_keys(app, code),
+    }
 
-    match action {
-        UiAction::None => {}
-        UiAction::Quit => app.should_quit = true,
-        UiAction::ShowSetup => app.view = AppView::Setup,
-        UiAction::ShowInspect(inspect) => {
-            app.inspect = Some(inspect);
-            app.view = AppView::Inspect;
-        }
+    if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c')) {
+        app.should_quit = true;
     }
 
     Ok(())
 }
 
-fn handle_inspect_keys(inspect: &mut InspectState, code: KeyCode) -> UiAction {
+fn handle_main_keys(app: &mut App, code: KeyCode) {
     match code {
-        KeyCode::Char('q') => UiAction::Quit,
-        KeyCode::Char('b') => UiAction::ShowSetup,
-        KeyCode::Down => {
-            let max_scroll = inspect.rows.len().saturating_sub(1) as u16;
-            inspect.scroll = inspect.scroll.saturating_add(1).min(max_scroll);
-            UiAction::None
-        }
+        KeyCode::Char('q') => app.enter_exit_prompt(),
+        KeyCode::Char('r') => app.reload_properties_from_disk(),
+        KeyCode::Char('s') => app.save_properties_to_disk(),
+        KeyCode::Char('i') => app.open_inspect(),
+        KeyCode::Char('e') => app.start_new_pair_editing(),
+        KeyCode::Enter => app.start_edit_selected_pair(),
+        KeyCode::Delete => app.remove_selected_property(),
         KeyCode::Up => {
-            inspect.scroll = inspect.scroll.saturating_sub(1);
-            UiAction::None
+            app.selected_property = app.selected_property.saturating_sub(1);
         }
-        _ => UiAction::None,
+        KeyCode::Down => {
+            if !app.properties.is_empty() {
+                let max = app.properties.len().saturating_sub(1);
+                app.selected_property = (app.selected_property + 1).min(max);
+            }
+        }
+        KeyCode::Backspace => {
+            app.path_input.pop();
+            app.loaded_from_path = None;
+        }
+        KeyCode::Char(ch) => {
+            app.path_input.push(ch);
+            app.loaded_from_path = None;
+        }
+        _ => {}
     }
 }
 
-fn handle_setup_keys(
-    setup: &mut SetupState,
-    code: KeyCode,
-    modifiers: KeyModifiers,
-) -> Result<UiAction> {
-    if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('l')) {
-        load_properties_into_setup(setup, true);
-        return Ok(UiAction::None);
-    }
-
-    if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('s')) {
-        return execute_setup_action(setup);
-    }
-
+fn handle_editing_keys(app: &mut App, code: KeyCode) {
     match code {
-        KeyCode::Char('q') => return Ok(UiAction::Quit),
-        KeyCode::Tab => setup.focus = next_focus(setup.focus, setup.mode),
-        KeyCode::BackTab => setup.focus = prev_focus(setup.focus, setup.mode),
-        KeyCode::Left if setup.focus == SetupFocus::Mode => setup.mode = SetupMode::Inspect,
-        KeyCode::Right if setup.focus == SetupFocus::Mode => {
-            setup.mode = SetupMode::Create;
-            load_properties_into_setup(setup, false);
+        KeyCode::Esc => {
+            app.current_screen = CurrentScreen::Main;
+            app.currently_editing = None;
+            app.status = String::from("Editing canceled");
         }
+        KeyCode::Tab => app.toggle_editing_field(),
         KeyCode::Enter => {
-            if setup.mode == SetupMode::Create
-                && setup.focus == SetupFocus::Property
-                && !setup.property_input.trim().is_empty()
-            {
-                add_property_from_input(setup)?;
+            if matches!(app.currently_editing, Some(EditingField::Key)) {
+                app.currently_editing = Some(EditingField::Value);
             } else {
-                return execute_setup_action(setup);
+                app.commit_current_pair();
             }
         }
-        KeyCode::Delete if setup.mode == SetupMode::Create && setup.focus == SetupFocus::Property => {
-            if !setup.properties.is_empty() {
-                let idx = setup.selected_property.min(setup.properties.len() - 1);
-                setup.properties.remove(idx);
-                if setup.selected_property > 0 {
-                    setup.selected_property -= 1;
-                }
-                setup.status = String::from("Removed selected property");
+        KeyCode::Backspace => match app.currently_editing {
+            Some(EditingField::Key) => {
+                app.key_input.pop();
             }
-        }
-        KeyCode::Up if setup.mode == SetupMode::Create && setup.focus == SetupFocus::Property => {
-            if !setup.properties.is_empty() {
-                setup.selected_property = setup.selected_property.saturating_sub(1);
+            Some(EditingField::Value) => {
+                app.value_input.pop();
             }
-        }
-        KeyCode::Down if setup.mode == SetupMode::Create && setup.focus == SetupFocus::Property => {
-            if !setup.properties.is_empty() {
-                let max = setup.properties.len().saturating_sub(1);
-                setup.selected_property = (setup.selected_property + 1).min(max);
-            }
-        }
-        KeyCode::Backspace => match setup.focus {
-            SetupFocus::Path => {
-                setup.path_input.pop();
-                if setup.mode == SetupMode::Create {
-                    setup.loaded_from_path = None;
-                    setup.status = String::from("Path changed. Press Ctrl+L to load properties from file");
-                }
-            }
-            SetupFocus::Property if setup.mode == SetupMode::Create => {
-                setup.property_input.pop();
-            }
-            _ => {}
+            None => {}
         },
-        KeyCode::Char(ch) => match setup.focus {
-            SetupFocus::Path => {
-                setup.path_input.push(ch);
-                if setup.mode == SetupMode::Create {
-                    setup.loaded_from_path = None;
-                    setup.status = String::from("Path changed. Press Ctrl+L to load properties from file");
-                }
-            }
-            SetupFocus::Property if setup.mode == SetupMode::Create => setup.property_input.push(ch),
-            SetupFocus::Mode => {
-                if ch == 'i' || ch == 'I' {
-                    setup.mode = SetupMode::Inspect;
-                } else if ch == 'c' || ch == 'C' {
-                    setup.mode = SetupMode::Create;
-                    load_properties_into_setup(setup, false);
-                }
-            }
-            _ => {}
+        KeyCode::Char(ch) => match app.currently_editing {
+            Some(EditingField::Key) => app.key_input.push(ch),
+            Some(EditingField::Value) => app.value_input.push(ch),
+            None => {}
         },
         _ => {}
     }
-
-    Ok(UiAction::None)
 }
 
-fn add_property_from_input(setup: &mut SetupState) -> Result<()> {
-    let prop = setup.property_input.trim().to_string();
-    parse_property(&prop)?;
-    setup.properties.push(prop);
-    setup.property_input.clear();
-    setup.selected_property = setup.properties.len().saturating_sub(1);
-    setup.loaded_from_path = None;
-    setup.status = String::from("Property added");
-    Ok(())
+fn handle_inspect_keys(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Char('q') => app.enter_exit_prompt(),
+        KeyCode::Char('b') | KeyCode::Esc => app.current_screen = CurrentScreen::Main,
+        KeyCode::Up => {
+            app.inspect_scroll = app.inspect_scroll.saturating_sub(1);
+        }
+        KeyCode::Down => {
+            let max = app.inspect_rows.len().saturating_sub(1) as u16;
+            app.inspect_scroll = app.inspect_scroll.saturating_add(1).min(max);
+        }
+        _ => {}
+    }
 }
 
-fn load_properties_into_setup(setup: &mut SetupState, force: bool) {
-    if setup.mode != SetupMode::Create {
-        return;
+fn handle_exit_keys(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Char('y') => app.should_quit = true,
+        KeyCode::Char('n') | KeyCode::Char('q') | KeyCode::Esc => {
+            app.current_screen = app.previous_screen;
+        }
+        _ => {}
+    }
+}
+
+impl App {
+    fn enter_exit_prompt(&mut self) {
+        self.previous_screen = self.current_screen;
+        self.current_screen = CurrentScreen::Exiting;
     }
 
-    let path = setup.path_input.trim();
-    if path.is_empty() {
-        setup.status = String::from("Path is required before loading properties");
-        return;
+    fn start_new_pair_editing(&mut self) {
+        self.key_input.clear();
+        self.value_input.clear();
+        self.currently_editing = Some(EditingField::Key);
+        self.current_screen = CurrentScreen::Editing;
     }
 
-    if !force {
-        if !setup.properties.is_empty() {
+    fn start_edit_selected_pair(&mut self) {
+        let Some(prop) = self.properties.get(self.selected_property).cloned() else {
+            self.status = String::from("No property selected");
+            return;
+        };
+
+        let Some((key, value)) = split_property(&prop) else {
+            self.status = String::from("Selected property is invalid");
+            return;
+        };
+
+        self.key_input = key.to_string();
+        self.value_input = value.to_string();
+        self.currently_editing = Some(EditingField::Value);
+        self.current_screen = CurrentScreen::Editing;
+    }
+
+    fn toggle_editing_field(&mut self) {
+        self.currently_editing = match self.currently_editing {
+            Some(EditingField::Key) => Some(EditingField::Value),
+            Some(EditingField::Value) => Some(EditingField::Key),
+            None => Some(EditingField::Key),
+        };
+    }
+
+    fn commit_current_pair(&mut self) {
+        let key = self.key_input.trim();
+        if key.is_empty() {
+            self.status = String::from("Key cannot be empty");
             return;
         }
-        if setup.loaded_from_path.as_deref() == Some(path) {
+
+        let pair = format!("{key}={}", self.value_input);
+        if parse_property(&pair).is_err() {
+            self.status = String::from("Value is invalid. Use plain value or typed form like int:42");
             return;
+        }
+
+        if let Some(idx) = self.properties.iter().position(|p| property_key(p) == key) {
+            self.properties[idx] = pair;
+            self.selected_property = idx;
+            self.status = format!("Updated property '{key}'");
+        } else {
+            self.properties.push(pair);
+            self.selected_property = self.properties.len().saturating_sub(1);
+            self.status = format!("Added property '{key}'");
+        }
+
+        self.key_input.clear();
+        self.value_input.clear();
+        self.currently_editing = None;
+        self.loaded_from_path = None;
+        self.current_screen = CurrentScreen::Main;
+    }
+
+    fn remove_selected_property(&mut self) {
+        if self.properties.is_empty() {
+            self.status = String::from("No property to remove");
+            return;
+        }
+
+        let idx = self.selected_property.min(self.properties.len() - 1);
+        let removed_key = property_key(&self.properties[idx]).to_string();
+        self.properties.remove(idx);
+        if self.selected_property > 0 {
+            self.selected_property -= 1;
+        }
+        self.loaded_from_path = None;
+        self.status = format!("Removed property '{removed_key}'");
+    }
+
+    fn reload_properties_from_disk(&mut self) {
+        let path = self.path_input.trim();
+        if path.is_empty() {
+            self.status = String::from("Path is required");
+            return;
+        }
+
+        match load_editable_properties_from_path(path) {
+            Ok((properties, skipped)) => {
+                self.properties = properties;
+                self.selected_property = self.properties.len().saturating_sub(1);
+                self.loaded_from_path = Some(path.to_string());
+                self.status = if skipped > 0 {
+                    format!("Loaded {} properties ({skipped} unsupported skipped)", self.properties.len())
+                } else {
+                    format!("Loaded {} properties", self.properties.len())
+                };
+            }
+            Err(err) => {
+                self.status = format!("Reload failed: {err}");
+            }
         }
     }
 
-    match load_editable_properties_from_path(path) {
-        Ok((properties, skipped)) => {
-            setup.properties = properties;
-            setup.selected_property = setup.properties.len().saturating_sub(1);
-            setup.loaded_from_path = Some(path.to_string());
-            setup.status = if skipped > 0 {
-                format!("Loaded {} properties ({skipped} unsupported root values skipped)", setup.properties.len())
-            } else {
-                format!("Loaded {} properties", setup.properties.len())
-            };
+    fn save_properties_to_disk(&mut self) {
+        let path = self.path_input.trim();
+        if path.is_empty() {
+            self.status = String::from("Path is required");
+            return;
         }
-        Err(err) => {
-            setup.status = format!("Could not load properties: {err}");
+
+        match create_file_with_props(path, &self.properties) {
+            Ok(()) => {
+                self.loaded_from_path = Some(path.to_string());
+                self.status = format!("Saved {} properties", self.properties.len());
+            }
+            Err(err) => {
+                self.status = format!("Save failed: {err}");
+            }
+        }
+    }
+
+    fn open_inspect(&mut self) {
+        let path = self.path_input.trim().to_string();
+        if path.is_empty() {
+            self.status = String::from("Path is required");
+            return;
+        }
+
+        if let Err(err) = create_file_with_props(&path, &self.properties) {
+            self.status = format!("Could not apply staged properties: {err}");
+            return;
+        }
+
+        match load_rows_from_path(&path) {
+            Ok(rows) => {
+                self.inspect_rows = rows;
+                self.inspect_scroll = 0;
+                self.current_screen = CurrentScreen::Inspect;
+                self.status = String::from("Inspecting document");
+            }
+            Err(err) => {
+                self.status = format!("Inspect failed: {err}");
+            }
         }
     }
 }
@@ -513,192 +553,209 @@ fn scalar_to_editable_property(key: &str, value: ScalarValue) -> Option<String> 
     }
 }
 
-fn execute_setup_action(setup: &mut SetupState) -> Result<UiAction> {
-    let path = setup.path_input.trim();
-    if path.is_empty() {
-        setup.status = String::from("Path is required");
-        return Ok(UiAction::None);
-    }
-
-    match setup.mode {
-        SetupMode::Inspect => {
-            if !setup.properties.is_empty() {
-                if let Err(err) = create_file_with_props(path, &setup.properties) {
-                    setup.status = format!("Inspect failed while applying staged properties: {err}");
-                    return Ok(UiAction::None);
-                }
-            }
-
-            let rows = match load_rows_from_path(path) {
-                Ok(rows) => rows,
-                Err(err) => {
-                    setup.status = format!("Inspect failed: {err}");
-                    return Ok(UiAction::None);
-                }
-            };
-            Ok(UiAction::ShowInspect(InspectState {
-                rows,
-                scroll: 0,
-                path: path.to_string(),
-            }))
-        }
-        SetupMode::Create => {
-            if let Err(err) = create_file_with_props(path, &setup.properties) {
-                setup.status = format!("Create failed: {err}");
-                return Ok(UiAction::None);
-            }
-
-            let rows = match load_rows_from_path(path) {
-                Ok(rows) => rows,
-                Err(err) => {
-                    setup.status = format!("Created but inspect failed: {err}");
-                    return Ok(UiAction::None);
-                }
-            };
-
-            Ok(UiAction::ShowInspect(InspectState {
-                rows,
-                scroll: 0,
-                path: path.to_string(),
-            }))
-        }
-    }
-}
-
-fn next_focus(current: SetupFocus, mode: SetupMode) -> SetupFocus {
-    match (current, mode) {
-        (SetupFocus::Mode, SetupMode::Create) => SetupFocus::Path,
-        (SetupFocus::Mode, SetupMode::Inspect) => SetupFocus::Path,
-        (SetupFocus::Path, SetupMode::Create) => SetupFocus::Property,
-        (SetupFocus::Path, SetupMode::Inspect) => SetupFocus::Mode,
-        (SetupFocus::Property, _) => SetupFocus::Mode,
-    }
-}
-
-fn prev_focus(current: SetupFocus, mode: SetupMode) -> SetupFocus {
-    match (current, mode) {
-        (SetupFocus::Mode, SetupMode::Create) => SetupFocus::Property,
-        (SetupFocus::Mode, SetupMode::Inspect) => SetupFocus::Path,
-        (SetupFocus::Path, _) => SetupFocus::Mode,
-        (SetupFocus::Property, _) => SetupFocus::Path,
-    }
-}
-
 fn render(area: Rect, frame: &mut ratatui::Frame, app: &App) {
-    match app.view {
-        AppView::Setup => render_setup(area, frame, &app.setup),
-        AppView::Inspect => {
-            if let Some(inspect) = &app.inspect {
-                render_inspect(area, frame, inspect);
-            } else {
-                render_setup(area, frame, &app.setup);
-            }
-        }
+    match app.current_screen {
+        CurrentScreen::Main | CurrentScreen::Editing => render_main(area, frame, app),
+        CurrentScreen::Inspect => render_inspect(area, frame, app),
+        CurrentScreen::Exiting => match app.previous_screen {
+            CurrentScreen::Inspect => render_inspect(area, frame, app),
+            _ => render_main(area, frame, app),
+        },
+    }
+
+    if app.current_screen == CurrentScreen::Editing {
+        render_editing_popup(area, frame, app);
+    }
+
+    if app.current_screen == CurrentScreen::Exiting {
+        render_exit_popup(area, frame);
     }
 }
 
-fn render_setup(area: Rect, frame: &mut ratatui::Frame, setup: &SetupState) {
+fn render_main(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Min(6),
-            Constraint::Length(2),
-        ])
+        .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(3)])
         .split(area);
 
-    let mode_text = match setup.mode {
-        SetupMode::Inspect => "Mode: Inspect",
-        SetupMode::Create => "Mode: Create/Update",
-    };
-    let mode_style = if setup.focus == SetupFocus::Mode {
-        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-    };
+    let title = Paragraph::new(Line::from(vec![
+        Span::styled("Automerge Editor", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        Span::raw(" | Path: "),
+        Span::styled(app.path_input.as_str(), Style::default().fg(Color::Yellow)),
+    ]))
+    .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(title, chunks[0]);
 
-    let mode_block = Paragraph::new(mode_text)
-        .style(mode_style)
-        .block(Block::default().borders(Borders::ALL).title("Action"));
-    frame.render_widget(mode_block, chunks[0]);
-
-    let path_style = if setup.focus == SetupFocus::Path {
-        Style::default().fg(Color::Yellow)
+    let list_items: Vec<ListItem<'_>> = if app.properties.is_empty() {
+        vec![ListItem::new(Line::from("(no properties yet)"))]
     } else {
-        Style::default()
-    };
-    let path_block = Paragraph::new(setup.path_input.as_str())
-        .style(path_style)
-        .block(Block::default().borders(Borders::ALL).title("Document Path"));
-    frame.render_widget(path_block, chunks[1]);
-
-    let prop_help = if setup.mode == SetupMode::Create {
-        "Property Input (key=value or key=type:value, Enter to add)"
-    } else {
-        "Property Input (switch to Create mode to use)"
-    };
-    let prop_style = if setup.focus == SetupFocus::Property && setup.mode == SetupMode::Create {
-        Style::default().fg(Color::Yellow)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-    let prop_block = Paragraph::new(setup.property_input.as_str())
-        .style(prop_style)
-        .block(Block::default().borders(Borders::ALL).title(prop_help));
-    frame.render_widget(prop_block, chunks[2]);
-
-    let list_lines: Vec<Line<'_>> = if setup.properties.is_empty() {
-        vec![Line::from("(no properties yet)")]
-    } else {
-        setup
-            .properties
+        app.properties
             .iter()
-            .enumerate()
-            .map(|(idx, prop)| {
-                if idx == setup.selected_property {
-                    Line::styled(format!("> {prop}"), Style::default().fg(Color::Cyan))
-                } else {
-                    Line::from(format!("  {prop}"))
-                }
-            })
+            .map(|p| ListItem::new(Line::from(p.as_str())))
             .collect()
     };
-    let props_block = Paragraph::new(list_lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Properties (loaded/editable, Delete removes selected)"),
-    );
-    frame.render_widget(props_block, chunks[3]);
 
-    let hint = "Tab/Shift+Tab switch fields | Left/Right mode | Ctrl+L load existing props | Ctrl+S run | q quit | In inspect: b back";
-    let status = format!("{} | {}", hint, setup.status);
-    frame.render_widget(Paragraph::new(status), chunks[4]);
+    let list = List::new(list_items)
+        .block(Block::default().borders(Borders::ALL).title("Properties"))
+        .highlight_style(Style::default().fg(Color::Black).bg(Color::LightGreen).add_modifier(Modifier::BOLD))
+        .highlight_symbol("> ");
+
+    let mut list_state = ListState::default();
+    if !app.properties.is_empty() {
+        list_state.select(Some(app.selected_property.min(app.properties.len() - 1)));
+    }
+    frame.render_stateful_widget(list, chunks[1], &mut list_state);
+
+    let footer_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(chunks[2]);
+
+    let mode_line = Line::from(vec![
+        Span::styled("Main Mode", Style::default().fg(Color::Green)),
+        Span::raw(" | "),
+        Span::styled(app.status.as_str(), Style::default().fg(Color::Cyan)),
+    ]);
+    let mode_footer = Paragraph::new(mode_line).block(Block::default().borders(Borders::ALL));
+    frame.render_widget(mode_footer, footer_chunks[0]);
+
+    let hint_line = Line::from(vec![Span::styled(
+        "q:quit e:new Enter:edit del:remove s:save r:reload i:inspect",
+        Style::default().fg(Color::LightRed),
+    )]);
+    let key_footer = Paragraph::new(hint_line).block(Block::default().borders(Borders::ALL));
+    frame.render_widget(key_footer, footer_chunks[1]);
 }
 
-fn render_inspect(area: Rect, frame: &mut ratatui::Frame, inspect: &InspectState) {
-    let title = format!("Automerge Inspector - {} (q quit, b back)", inspect.path);
-    let lines: Vec<Line<'_>> = if inspect.rows.is_empty() {
+fn render_inspect(area: Rect, frame: &mut ratatui::Frame, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(3)])
+        .split(area);
+
+    let title = Paragraph::new(Line::from(vec![
+        Span::styled("Automerge Inspect", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::raw(" | Path: "),
+        Span::styled(app.path_input.as_str(), Style::default().fg(Color::Cyan)),
+    ]))
+    .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(title, chunks[0]);
+
+    let lines: Vec<Line<'_>> = if app.inspect_rows.is_empty() {
         vec![Line::from("(root object is empty)")]
     } else {
-        inspect
-            .rows
+        app.inspect_rows
             .iter()
             .map(|row| Line::from(row.as_str()))
             .collect()
     };
 
     let paragraph = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(title)
+                .title("Root Fields")
                 .title_style(Style::default().add_modifier(Modifier::BOLD)),
         )
-        .scroll((inspect.scroll, 0));
+        .scroll((app.inspect_scroll, 0));
 
-    frame.render_widget(paragraph, area);
+    frame.render_widget(paragraph, chunks[1]);
+
+    let footer_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(chunks[2]);
+
+    let mode_footer = Paragraph::new(Line::from(vec![
+        Span::styled("Inspect Mode", Style::default().fg(Color::Yellow)),
+        Span::raw(" | "),
+        Span::styled(app.status.as_str(), Style::default().fg(Color::Cyan)),
+    ]))
+    .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(mode_footer, footer_chunks[0]);
+
+    let key_footer = Paragraph::new(Line::from(vec![Span::styled(
+        "b/esc:back  q:quit  up/down:scroll",
+        Style::default().fg(Color::LightRed),
+    )]))
+    .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(key_footer, footer_chunks[1]);
+}
+
+fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
+    let popup_area = centered_rect(70, 30, area);
+    frame.render_widget(Clear, popup_area);
+
+    let popup_block = Block::default()
+        .title("Edit Property")
+        .borders(Borders::ALL)
+        .style(Style::default().bg(Color::DarkGray));
+    frame.render_widget(popup_block, popup_area);
+
+    let popup_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([Constraint::Length(3), Constraint::Length(3), Constraint::Length(2)])
+        .split(popup_area);
+
+    let mut key_block = Block::default().title("Key").borders(Borders::ALL);
+    let mut value_block = Block::default().title("Value (plain or typed, e.g. int:42)").borders(Borders::ALL);
+    let active_style = Style::default().bg(Color::LightYellow).fg(Color::Black);
+
+    match app.currently_editing {
+        Some(EditingField::Key) => key_block = key_block.style(active_style),
+        Some(EditingField::Value) => value_block = value_block.style(active_style),
+        None => {}
+    }
+
+    let key_paragraph = Paragraph::new(app.key_input.as_str()).block(key_block);
+    frame.render_widget(key_paragraph, popup_chunks[0]);
+
+    let value_paragraph = Paragraph::new(app.value_input.as_str()).block(value_block);
+    frame.render_widget(value_paragraph, popup_chunks[1]);
+
+    let help = Paragraph::new("Tab: switch field | Enter: next/save | Esc: cancel")
+        .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(help, popup_chunks[2]);
+}
+
+fn render_exit_popup(area: Rect, frame: &mut ratatui::Frame) {
+    let popup_area = centered_rect(40, 20, area);
+    frame.render_widget(Clear, popup_area);
+
+    let popup = Paragraph::new("Exit without further changes? (y/n)")
+        .style(Style::default().fg(Color::White).bg(Color::DarkGray))
+        .block(Block::default().title("Confirm Exit").borders(Borders::ALL));
+    frame.render_widget(popup, popup_area);
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let popup_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(popup_layout[1])[1]
+}
+
+fn split_property(prop: &str) -> Option<(&str, &str)> {
+    prop.split_once('=')
+}
+
+fn property_key(prop: &str) -> &str {
+    split_property(prop).map(|(k, _)| k).unwrap_or("")
 }
 
 fn read_root_rows(doc: &Automerge) -> Result<Vec<String>> {
