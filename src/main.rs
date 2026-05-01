@@ -19,8 +19,34 @@ use ratatui::Terminal;
 enum CurrentScreen {
     Main,
     Editing,
+    PathPrompt,
     Inspect,
     Exiting,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathPromptAction {
+    Reload,
+    Save,
+    Inspect,
+}
+
+impl PathPromptAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            PathPromptAction::Reload => "reload",
+            PathPromptAction::Save => "save",
+            PathPromptAction::Inspect => "inspect",
+        }
+    }
+
+    fn title_str(self) -> &'static str {
+        match self {
+            PathPromptAction::Reload => "Path Required (reload)",
+            PathPromptAction::Save => "Path Required (save)",
+            PathPromptAction::Inspect => "Path Required (inspect)",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,6 +162,9 @@ struct App {
     inspect_target_key: Option<String>,
     inspect_doc_bytes: Vec<u8>,
 
+    path_prompt_input: String,
+    path_prompt_action: Option<PathPromptAction>,
+
     status: String,
     should_quit: bool,
 }
@@ -198,6 +227,9 @@ fn main() -> Result<()> {
         inspect_target_nav_path: Vec::new(),
         inspect_target_key: None,
         inspect_doc_bytes: Vec::new(),
+
+        path_prompt_input: String::new(),
+        path_prompt_action: None,
 
         status: String::from("r: reload  e: new pair  Enter: edit selected  s: save  i: inspect"),
         should_quit: false,
@@ -758,6 +790,7 @@ fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Re
     match app.current_screen {
         CurrentScreen::Main => handle_main_keys(app, code),
         CurrentScreen::Editing => handle_editing_keys(app, code),
+        CurrentScreen::PathPrompt => handle_path_prompt_keys(app, code),
         CurrentScreen::Inspect => handle_inspect_keys(app, code),
         CurrentScreen::Exiting => handle_exit_keys(app, code),
     }
@@ -775,6 +808,7 @@ fn handle_main_keys(app: &mut App, code: KeyCode) {
         KeyCode::Char('r') => app.reload_properties_from_disk(),
         KeyCode::Char('s') => app.save_properties_to_disk(),
         KeyCode::Char('i') => app.open_inspect(),
+        KeyCode::Char('p') => app.request_path_for(PathPromptAction::Save),
         KeyCode::Char('e') => app.start_new_pair_editing(),
         KeyCode::Enter => app.start_edit_selected_pair(),
         KeyCode::Delete => app.remove_selected_property(),
@@ -958,6 +992,26 @@ fn handle_inspect_keys(app: &mut App, code: KeyCode) {
     }
 }
 
+fn handle_path_prompt_keys(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Esc => {
+            app.current_screen = CurrentScreen::Main;
+            app.path_prompt_action = None;
+            app.status = String::from("Path prompt canceled");
+        }
+        KeyCode::Enter => {
+            app.submit_path_prompt();
+        }
+        KeyCode::Backspace => {
+            app.path_prompt_input.pop();
+        }
+        KeyCode::Char(ch) => {
+            app.path_prompt_input.push(ch);
+        }
+        _ => {}
+    }
+}
+
 fn handle_exit_keys(app: &mut App, code: KeyCode) {
     match code {
         KeyCode::Char('y') => app.should_quit = true,
@@ -993,6 +1047,37 @@ impl App {
     fn enter_exit_prompt(&mut self) {
         self.previous_screen = self.current_screen;
         self.current_screen = CurrentScreen::Exiting;
+    }
+
+    fn request_path_for(&mut self, action: PathPromptAction) {
+        self.path_prompt_action = Some(action);
+        self.path_prompt_input = self.path_input.clone();
+        self.current_screen = CurrentScreen::PathPrompt;
+        self.status = format!("Enter file path to {}", action.as_str());
+    }
+
+    fn submit_path_prompt(&mut self) {
+        let path = self.path_prompt_input.trim();
+        if path.is_empty() {
+            self.status = String::from("Path is required");
+            return;
+        }
+
+        self.path_input = path.to_string();
+        self.loaded_from_path = None;
+
+        let action = self.path_prompt_action;
+        self.path_prompt_action = None;
+        self.current_screen = CurrentScreen::Main;
+
+        match action {
+            Some(PathPromptAction::Reload) => self.reload_properties_from_disk_with_current_path(),
+            Some(PathPromptAction::Save) => self.save_properties_to_disk_with_current_path(),
+            Some(PathPromptAction::Inspect) => self.open_inspect_with_current_path(),
+            None => {
+                self.status = String::from("No action selected for path prompt");
+            }
+        }
     }
 
     fn start_new_pair_editing(&mut self) {
@@ -1271,9 +1356,15 @@ impl App {
     fn reload_properties_from_disk(&mut self) {
         let path = self.path_input.trim();
         if path.is_empty() {
-            self.status = String::from("Path is required");
+            self.request_path_for(PathPromptAction::Reload);
             return;
         }
+
+        self.reload_properties_from_disk_with_current_path();
+    }
+
+    fn reload_properties_from_disk_with_current_path(&mut self) {
+        let path = self.path_input.trim();
 
         match load_editable_properties_from_path(path) {
             Ok((entries, skipped)) => {
@@ -1298,9 +1389,15 @@ impl App {
     fn save_properties_to_disk(&mut self) {
         let path = self.path_input.trim();
         if path.is_empty() {
-            self.status = String::from("Path is required");
+            self.request_path_for(PathPromptAction::Save);
             return;
         }
+
+        self.save_properties_to_disk_with_current_path();
+    }
+
+    fn save_properties_to_disk_with_current_path(&mut self) {
+        let path = self.path_input.trim();
 
         match create_file_with_props(path, &self.entries) {
             Ok(()) => {
@@ -1316,9 +1413,15 @@ impl App {
     fn open_inspect(&mut self) {
         let path = self.path_input.trim().to_string();
         if path.is_empty() {
-            self.status = String::from("Path is required");
+            self.request_path_for(PathPromptAction::Inspect);
             return;
         }
+
+        self.open_inspect_with_current_path();
+    }
+
+    fn open_inspect_with_current_path(&mut self) {
+        let path = self.path_input.trim().to_string();
 
         let selected_key = self
             .current_entries()
@@ -1707,7 +1810,9 @@ fn value_snapshot_for_heads(
 
 fn render(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     match app.current_screen {
-        CurrentScreen::Main | CurrentScreen::Editing => render_main(area, frame, app),
+        CurrentScreen::Main | CurrentScreen::Editing | CurrentScreen::PathPrompt => {
+            render_main(area, frame, app)
+        }
         CurrentScreen::Inspect => render_inspect(area, frame, app),
         CurrentScreen::Exiting => match app.previous_screen {
             CurrentScreen::Inspect => render_inspect(area, frame, app),
@@ -1717,6 +1822,10 @@ fn render(area: Rect, frame: &mut ratatui::Frame, app: &App) {
 
     if app.current_screen == CurrentScreen::Editing {
         render_editing_popup(area, frame, app);
+    }
+
+    if app.current_screen == CurrentScreen::PathPrompt {
+        render_path_prompt_popup(area, frame, app);
     }
 
     if app.current_screen == CurrentScreen::Exiting {
@@ -1784,7 +1893,7 @@ fn render_main(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     frame.render_widget(mode_footer, footer_chunks[0]);
 
     let hint_line = Line::from(vec![Span::styled(
-        "q:quit e:new Enter:edit/drill del:remove b:up s:save r:reload i:inspect",
+        "q:quit p:path e:new Enter:edit/drill del:remove b/esc:up s:save r:reload i:inspect",
         Style::default().fg(Color::LightRed),
     )]);
     let key_footer = Paragraph::new(hint_line).block(Block::default().borders(Borders::ALL));
@@ -1869,13 +1978,13 @@ fn read_root_rows_at(doc: &Automerge, heads: &[ChangeHash]) -> Result<Vec<String
 }
 
 fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
-    let popup_area = centered_rect(70, 30, area);
+    let popup_area = centered_rect(80, 70, area);
     frame.render_widget(Clear, popup_area);
 
     let popup_block = Block::default()
         .title("Edit Property")
         .borders(Borders::ALL)
-        .style(Style::default().bg(Color::DarkGray));
+        .style(Style::default().bg(Color::DarkGray).fg(Color::White));
     frame.render_widget(popup_block, popup_area);
 
     let popup_chunks = Layout::default()
@@ -1885,35 +1994,72 @@ fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
             Constraint::Length(3),
             Constraint::Length(3),
             Constraint::Length(3),
+            Constraint::Min(2),
             Constraint::Length(3),
-            Constraint::Length(2),
         ])
         .split(popup_area);
 
+    let base_border = Style::default().fg(Color::Gray);
+    let active_border = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let base_text = Style::default().fg(Color::White);
+    let active_input = Style::default().bg(Color::LightYellow).fg(Color::Black);
+
     let mut key_block = Block::default()
         .title(if app.in_list_level() { "Key (auto index)" } else { "Key" })
-        .borders(Borders::ALL);
-    let mut kind_block = Block::default().title("Kind").borders(Borders::ALL);
-    let mut type_block = Block::default().title("Type").borders(Borders::ALL);
-    let mut value_block = Block::default().title("Value").borders(Borders::ALL);
-    let active_style = Style::default().bg(Color::LightYellow).fg(Color::Black);
+        .borders(Borders::ALL)
+        .border_style(base_border)
+        .title_style(base_text);
+    let mut kind_block = Block::default()
+        .title("Kind")
+        .borders(Borders::ALL)
+        .border_style(base_border)
+        .title_style(base_text);
+    let mut type_block = Block::default()
+        .title("Type")
+        .borders(Borders::ALL)
+        .border_style(base_border)
+        .title_style(base_text);
+    let mut value_block = Block::default()
+        .title("Value")
+        .borders(Borders::ALL)
+        .border_style(base_border)
+        .title_style(base_text);
+
+    let mut key_style = base_text;
+    let mut kind_style = base_text;
+    let mut type_style = base_text;
+    let mut value_style = base_text;
 
     if app.in_list_level() {
         key_block = key_block.style(Style::default().fg(Color::DarkGray));
+        key_style = Style::default().fg(Color::DarkGray);
     }
 
     match app.currently_editing {
-        Some(EditingField::Key) => key_block = key_block.style(active_style),
-        Some(EditingField::Kind) => kind_block = kind_block.style(active_style),
-        Some(EditingField::Type) => type_block = type_block.style(active_style),
-        Some(EditingField::Value) => value_block = value_block.style(active_style),
+        Some(EditingField::Key) => {
+            key_block = key_block.border_style(active_border);
+            key_style = active_input;
+        }
+        Some(EditingField::Kind) => {
+            kind_block = kind_block.border_style(active_border);
+            kind_style = active_input;
+        }
+        Some(EditingField::Type) => {
+            type_block = type_block.border_style(active_border);
+            type_style = active_input;
+        }
+        Some(EditingField::Value) => {
+            value_block = value_block.border_style(active_border);
+            value_style = active_input;
+        }
         None => {}
     }
 
-    let key_paragraph = Paragraph::new(app.key_input.as_str()).block(key_block);
+    let key_paragraph = Paragraph::new(app.key_input.as_str()).style(key_style).block(key_block);
     frame.render_widget(key_paragraph, popup_chunks[0]);
 
     let kind_paragraph = Paragraph::new(format!("< {} >   (Left/Right, s/t/m/l)", app.editing_kind.as_str()))
+        .style(kind_style)
         .block(kind_block);
     frame.render_widget(kind_paragraph, popup_chunks[1]);
 
@@ -1922,7 +2068,7 @@ fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     } else {
         String::from("(scalar only)")
     };
-    let type_paragraph = Paragraph::new(type_text).block(type_block);
+    let type_paragraph = Paragraph::new(type_text).style(type_style).block(type_block);
     frame.render_widget(type_paragraph, popup_chunks[2]);
 
     let value_text = if app.editing_kind == EntryKind::Scalar || app.editing_kind == EntryKind::Text {
@@ -1930,12 +2076,53 @@ fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     } else {
         String::from("(not used for map/list)")
     };
-    let value_paragraph = Paragraph::new(value_text).block(value_block);
+    let value_paragraph = Paragraph::new(value_text).style(value_style).block(value_block);
     frame.render_widget(value_paragraph, popup_chunks[3]);
 
     let help = Paragraph::new("Tab: switch field | Enter: next/save | Left/Right: kind/type | Esc: cancel")
+        .style(base_text)
         .block(Block::default().borders(Borders::ALL));
     frame.render_widget(help, popup_chunks[4]);
+}
+
+fn render_path_prompt_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
+    let popup_area = centered_rect(70, 40, area);
+    frame.render_widget(Clear, popup_area);
+
+    let title = if let Some(action) = app.path_prompt_action {
+        action.title_str().to_string()
+    } else {
+        String::from("Path Required")
+    };
+
+    let popup_block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .style(Style::default().bg(Color::DarkGray).fg(Color::White));
+    frame.render_widget(popup_block, popup_area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Min(1),
+        ])
+        .split(popup_area);
+
+    let input = Paragraph::new(app.path_prompt_input.as_str())
+        .style(Style::default().fg(Color::Black).bg(Color::LightYellow))
+        .block(Block::default().title("Document Path").borders(Borders::ALL));
+    frame.render_widget(input, chunks[0]);
+
+    let help = Paragraph::new("Enter: confirm | Esc: cancel | Backspace: delete")
+        .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(help, chunks[1]);
+
+    let note = Paragraph::new("Path is required before save/reload/inspect can run.")
+        .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(note, chunks[2]);
 }
 
 fn render_exit_popup(area: Rect, frame: &mut ratatui::Frame) {
