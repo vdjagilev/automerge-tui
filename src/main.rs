@@ -15,23 +15,75 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Terminal;
 
-struct Theme;
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: Color,
+    fg: Color,
+    muted: Color,
+    disabled: Color,
+    green: Color,
+    yellow: Color,
+    cyan: Color,
+    orange: Color,
+    purple: Color,
+    selection_bg: Color,
+    input_active_bg: Color,
+    input_active_fg: Color,
+}
 
-impl Theme {
-    const BG: Color = Color::Rgb(39, 40, 34);
-    const FG: Color = Color::Rgb(248, 248, 242);
-    const MUTED: Color = Color::Rgb(117, 113, 94);
-    const DISABLED: Color = Color::Rgb(97, 94, 84);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeKind {
+    Monokai,
+    TokyoMidnight,
+}
 
-    const GREEN: Color = Color::Rgb(166, 226, 46);
-    const YELLOW: Color = Color::Rgb(230, 219, 116);
-    const CYAN: Color = Color::Rgb(102, 217, 239);
-    const ORANGE: Color = Color::Rgb(253, 151, 31);
-    const PURPLE: Color = Color::Rgb(174, 129, 255);
+impl ThemeKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            ThemeKind::Monokai => "Monokai",
+            ThemeKind::TokyoMidnight => "Tokyo Midnight",
+        }
+    }
 
-    const SELECTION_BG: Color = Color::Rgb(73, 72, 62);
-    const INPUT_ACTIVE_BG: Color = Color::Rgb(230, 219, 116);
-    const INPUT_ACTIVE_FG: Color = Color::Rgb(39, 40, 34);
+    fn toggled(self) -> Self {
+        match self {
+            ThemeKind::Monokai => ThemeKind::TokyoMidnight,
+            ThemeKind::TokyoMidnight => ThemeKind::Monokai,
+        }
+    }
+}
+
+fn palette(theme: ThemeKind) -> Palette {
+    match theme {
+        ThemeKind::Monokai => Palette {
+            bg: Color::Rgb(39, 40, 34),
+            fg: Color::Rgb(248, 248, 242),
+            muted: Color::Rgb(117, 113, 94),
+            disabled: Color::Rgb(97, 94, 84),
+            green: Color::Rgb(166, 226, 46),
+            yellow: Color::Rgb(230, 219, 116),
+            cyan: Color::Rgb(102, 217, 239),
+            orange: Color::Rgb(253, 151, 31),
+            purple: Color::Rgb(174, 129, 255),
+            selection_bg: Color::Rgb(73, 72, 62),
+            input_active_bg: Color::Rgb(230, 219, 116),
+            input_active_fg: Color::Rgb(39, 40, 34),
+        },
+        ThemeKind::TokyoMidnight => Palette {
+            bg: Color::Rgb(26, 27, 38),
+            fg: Color::Rgb(192, 202, 245),
+            muted: Color::Rgb(86, 95, 137),
+            disabled: Color::Rgb(65, 72, 104),
+            green: Color::Rgb(158, 206, 106),
+            yellow: Color::Rgb(224, 175, 104),
+            cyan: Color::Rgb(125, 207, 255),
+            orange: Color::Rgb(255, 158, 100),
+            purple: Color::Rgb(187, 154, 247),
+            selection_bg: Color::Rgb(41, 46, 66),
+            input_active_bg: Color::Rgb(41, 46, 66),
+            input_active_fg: Color::Rgb(224, 175, 104),
+        },
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -186,6 +238,7 @@ struct App {
 
     status: String,
     should_quit: bool,
+    theme_kind: ThemeKind,
 }
 
 #[derive(Clone)]
@@ -252,6 +305,7 @@ fn main() -> Result<()> {
 
         status: String::from("r: reload  e: new pair  Enter: edit selected  s: save  i: inspect"),
         should_quit: false,
+        theme_kind: ThemeKind::Monokai,
     };
 
     if !app.path_input.is_empty() {
@@ -827,6 +881,7 @@ fn handle_main_keys(app: &mut App, code: KeyCode) {
         KeyCode::Char('r') => app.reload_properties_from_disk(),
         KeyCode::Char('s') => app.save_properties_to_disk(),
         KeyCode::Char('i') => app.open_inspect(),
+        KeyCode::Char('T') => app.toggle_theme(),
         KeyCode::Char('p') => app.request_path_for(PathPromptAction::Save),
         KeyCode::Char('e') => app.start_new_pair_editing(),
         KeyCode::Enter => app.start_edit_selected_pair(),
@@ -996,6 +1051,7 @@ fn handle_inspect_keys(app: &mut App, code: KeyCode) {
     match code {
         KeyCode::Char('q') => app.enter_exit_prompt(),
         KeyCode::Char('b') | KeyCode::Esc => app.current_screen = CurrentScreen::Main,
+        KeyCode::Char('T') => app.toggle_theme(),
         KeyCode::Char('d') => app.toggle_inspect_mode(),
         KeyCode::Char('v') => app.reset_inspect_version(),
         KeyCode::Left => app.step_inspect_version(-1),
@@ -1066,6 +1122,11 @@ impl App {
     fn enter_exit_prompt(&mut self) {
         self.previous_screen = self.current_screen;
         self.current_screen = CurrentScreen::Exiting;
+    }
+
+    fn toggle_theme(&mut self) {
+        self.theme_kind = self.theme_kind.toggled();
+        self.status = format!("Theme switched to {}", self.theme_kind.as_str());
     }
 
     fn request_path_for(&mut self, action: PathPromptAction) {
@@ -1828,7 +1889,8 @@ fn value_snapshot_for_heads(
 }
 
 fn render(area: Rect, frame: &mut ratatui::Frame, app: &App) {
-    frame.render_widget(Block::default().style(Style::default().bg(Theme::BG)), area);
+    let theme = palette(app.theme_kind);
+    frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
 
     match app.current_screen {
         CurrentScreen::Main | CurrentScreen::Editing | CurrentScreen::PathPrompt => {
@@ -1850,11 +1912,13 @@ fn render(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     }
 
     if app.current_screen == CurrentScreen::Exiting {
-        render_exit_popup(area, frame);
+        render_exit_popup(area, frame, app);
     }
 }
 
 fn render_main(area: Rect, frame: &mut ratatui::Frame, app: &App) {
+    let theme = palette(app.theme_kind);
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(3)])
@@ -1869,18 +1933,20 @@ fn render_main(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     let title = Paragraph::new(Line::from(vec![
         Span::styled(
             "Automerge Editor",
-            Style::default().fg(Theme::GREEN).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.green).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" | Path: "),
-        Span::styled(app.path_input.as_str(), Style::default().fg(Theme::YELLOW)),
+        Span::styled(app.path_input.as_str(), Style::default().fg(theme.yellow)),
         Span::raw(" | Level: "),
-        Span::styled(breadcrumb, Style::default().fg(Theme::CYAN)),
+        Span::styled(breadcrumb, Style::default().fg(theme.cyan)),
+        Span::raw(" | Theme: "),
+        Span::styled(app.theme_kind.as_str(), Style::default().fg(theme.purple)),
     ]))
-    .style(Style::default().fg(Theme::FG).bg(Theme::BG))
+    .style(Style::default().fg(theme.fg).bg(theme.bg))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Theme::MUTED)),
+            .border_style(Style::default().fg(theme.muted)),
     );
     frame.render_widget(title, chunks[0]);
 
@@ -1896,18 +1962,18 @@ fn render_main(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     };
 
     let list = List::new(list_items)
-        .style(Style::default().fg(Theme::FG).bg(Theme::BG))
+        .style(Style::default().fg(theme.fg).bg(theme.bg))
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .title("Properties")
-                .border_style(Style::default().fg(Theme::MUTED))
-                .title_style(Style::default().fg(Theme::FG)),
+                .border_style(Style::default().fg(theme.muted))
+                .title_style(Style::default().fg(theme.fg)),
         )
         .highlight_style(
             Style::default()
-                .fg(Theme::FG)
-                .bg(Theme::SELECTION_BG)
+                .fg(theme.fg)
+                .bg(theme.selection_bg)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("> ");
@@ -1926,34 +1992,36 @@ fn render_main(area: Rect, frame: &mut ratatui::Frame, app: &App) {
         .split(chunks[2]);
 
     let mode_line = Line::from(vec![
-        Span::styled("Main Mode", Style::default().fg(Theme::GREEN)),
+        Span::styled("Main Mode", Style::default().fg(theme.green)),
         Span::raw(" | "),
-        Span::styled(app.status.as_str(), Style::default().fg(Theme::CYAN)),
+        Span::styled(app.status.as_str(), Style::default().fg(theme.cyan)),
     ]);
     let mode_footer = Paragraph::new(mode_line)
-        .style(Style::default().fg(Theme::FG).bg(Theme::BG))
+        .style(Style::default().fg(theme.fg).bg(theme.bg))
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Theme::MUTED)),
+                .border_style(Style::default().fg(theme.muted)),
         );
     frame.render_widget(mode_footer, footer_chunks[0]);
 
     let hint_line = Line::from(vec![Span::styled(
-        "q:quit p:path e:new Enter:edit/drill del:remove b/esc:up s:save r:reload i:inspect",
-        Style::default().fg(Theme::ORANGE),
+        "q:quit p:path e:new Enter:edit/drill del:remove b/esc:up s:save r:reload i:inspect T:theme",
+        Style::default().fg(theme.orange),
     )]);
     let key_footer = Paragraph::new(hint_line)
-        .style(Style::default().fg(Theme::FG).bg(Theme::BG))
+        .style(Style::default().fg(theme.fg).bg(theme.bg))
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Theme::MUTED)),
+                .border_style(Style::default().fg(theme.muted)),
         );
     frame.render_widget(key_footer, footer_chunks[1]);
 }
 
 fn render_inspect(area: Rect, frame: &mut ratatui::Frame, app: &App) {
+    let theme = palette(app.theme_kind);
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(3)])
@@ -1962,23 +2030,25 @@ fn render_inspect(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     let title = Paragraph::new(Line::from(vec![
         Span::styled(
             "Automerge Inspect",
-            Style::default().fg(Theme::YELLOW).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.yellow).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" | Path: "),
-        Span::styled(app.path_input.as_str(), Style::default().fg(Theme::CYAN)),
+        Span::styled(app.path_input.as_str(), Style::default().fg(theme.cyan)),
         Span::raw(" | Mode: "),
-        Span::styled(app.inspect_mode.as_str(), Style::default().fg(Theme::GREEN)),
+        Span::styled(app.inspect_mode.as_str(), Style::default().fg(theme.green)),
         Span::raw(" | Version: "),
         Span::styled(
             format!("{}/{}", app.inspect_version_index, app.inspect_version_count.saturating_sub(1)),
-            Style::default().fg(Theme::PURPLE),
+            Style::default().fg(theme.purple),
         ),
+        Span::raw(" | Theme: "),
+        Span::styled(app.theme_kind.as_str(), Style::default().fg(theme.purple)),
     ]))
-    .style(Style::default().fg(Theme::FG).bg(Theme::BG))
+    .style(Style::default().fg(theme.fg).bg(theme.bg))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Theme::MUTED)),
+            .border_style(Style::default().fg(theme.muted)),
     );
     frame.render_widget(title, chunks[0]);
 
@@ -1992,14 +2062,14 @@ fn render_inspect(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     };
 
     let paragraph = Paragraph::new(lines)
-        .style(Style::default().fg(Theme::FG).bg(Theme::BG))
+        .style(Style::default().fg(theme.fg).bg(theme.bg))
         .wrap(Wrap { trim: false })
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .title("Root Fields")
-                .title_style(Style::default().fg(Theme::FG).add_modifier(Modifier::BOLD))
-                .border_style(Style::default().fg(Theme::MUTED)),
+                .title_style(Style::default().fg(theme.fg).add_modifier(Modifier::BOLD))
+                .border_style(Style::default().fg(theme.muted)),
         )
         .scroll((app.inspect_scroll, 0));
 
@@ -2011,27 +2081,27 @@ fn render_inspect(area: Rect, frame: &mut ratatui::Frame, app: &App) {
         .split(chunks[2]);
 
     let mode_footer = Paragraph::new(Line::from(vec![
-        Span::styled("Inspect Mode", Style::default().fg(Theme::YELLOW)),
+        Span::styled("Inspect Mode", Style::default().fg(theme.yellow)),
         Span::raw(" | "),
-        Span::styled(app.status.as_str(), Style::default().fg(Theme::CYAN)),
+        Span::styled(app.status.as_str(), Style::default().fg(theme.cyan)),
     ]))
-    .style(Style::default().fg(Theme::FG).bg(Theme::BG))
+    .style(Style::default().fg(theme.fg).bg(theme.bg))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Theme::MUTED)),
+            .border_style(Style::default().fg(theme.muted)),
     );
     frame.render_widget(mode_footer, footer_chunks[0]);
 
     let key_footer = Paragraph::new(Line::from(vec![Span::styled(
-        "b/esc:back  q:quit  up/down:scroll  left/right:version  d:mode  v:current",
-        Style::default().fg(Theme::ORANGE),
+        "b/esc:back  q:quit  up/down:scroll  left/right:version  d:mode  v:current T:theme",
+        Style::default().fg(theme.orange),
     )]))
-    .style(Style::default().fg(Theme::FG).bg(Theme::BG))
+    .style(Style::default().fg(theme.fg).bg(theme.bg))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Theme::MUTED)),
+            .border_style(Style::default().fg(theme.muted)),
     );
     frame.render_widget(key_footer, footer_chunks[1]);
 }
@@ -2051,15 +2121,17 @@ fn read_root_rows_at(doc: &Automerge, heads: &[ChangeHash]) -> Result<Vec<String
 }
 
 fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
+    let theme = palette(app.theme_kind);
+
     let popup_area = centered_rect(80, 70, area);
     frame.render_widget(Clear, popup_area);
 
     let popup_block = Block::default()
         .title("Edit Property")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Theme::MUTED))
-        .title_style(Style::default().fg(Theme::FG).add_modifier(Modifier::BOLD))
-        .style(Style::default().bg(Theme::BG).fg(Theme::FG));
+        .border_style(Style::default().fg(theme.muted))
+        .title_style(Style::default().fg(theme.fg).add_modifier(Modifier::BOLD))
+        .style(Style::default().bg(theme.bg).fg(theme.fg));
     frame.render_widget(popup_block, popup_area);
 
     let popup_chunks = Layout::default()
@@ -2074,13 +2146,13 @@ fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
         ])
         .split(popup_area);
 
-    let base_border = Style::default().fg(Theme::MUTED);
-    let active_border = Style::default().fg(Theme::PURPLE).add_modifier(Modifier::BOLD);
-    let active_title = Style::default().fg(Theme::PURPLE).add_modifier(Modifier::BOLD);
-    let base_text = Style::default().fg(Theme::FG);
+    let base_border = Style::default().fg(theme.muted);
+    let active_border = Style::default().fg(theme.purple).add_modifier(Modifier::BOLD);
+    let active_title = Style::default().fg(theme.purple).add_modifier(Modifier::BOLD);
+    let base_text = Style::default().fg(theme.fg);
     let active_input = Style::default()
-        .bg(Theme::SELECTION_BG)
-        .fg(Theme::YELLOW)
+        .bg(theme.selection_bg)
+        .fg(theme.yellow)
         .add_modifier(Modifier::BOLD);
 
     let mut key_block = Block::default()
@@ -2110,8 +2182,8 @@ fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     let mut value_style = base_text;
 
     if app.in_list_level() {
-        key_block = key_block.style(Style::default().fg(Theme::DISABLED));
-        key_style = Style::default().fg(Theme::DISABLED);
+        key_block = key_block.style(Style::default().fg(theme.disabled));
+        key_style = Style::default().fg(theme.disabled);
     }
 
     match app.currently_editing {
@@ -2163,12 +2235,14 @@ fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Theme::MUTED)),
+                .border_style(Style::default().fg(theme.muted)),
         );
     frame.render_widget(help, popup_chunks[4]);
 }
 
 fn render_path_prompt_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
+    let theme = palette(app.theme_kind);
+
     let popup_area = centered_rect(70, 40, area);
     frame.render_widget(Clear, popup_area);
 
@@ -2181,9 +2255,9 @@ fn render_path_prompt_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     let popup_block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Theme::MUTED))
-        .title_style(Style::default().fg(Theme::FG).add_modifier(Modifier::BOLD))
-        .style(Style::default().bg(Theme::BG).fg(Theme::FG));
+        .border_style(Style::default().fg(theme.muted))
+        .title_style(Style::default().fg(theme.fg).add_modifier(Modifier::BOLD))
+        .style(Style::default().bg(theme.bg).fg(theme.fg));
     frame.render_widget(popup_block, popup_area);
 
     let chunks = Layout::default()
@@ -2197,47 +2271,49 @@ fn render_path_prompt_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
         .split(popup_area);
 
     let input = Paragraph::new(app.path_prompt_input.as_str())
-        .style(Style::default().fg(Theme::INPUT_ACTIVE_FG).bg(Theme::INPUT_ACTIVE_BG))
+        .style(Style::default().fg(theme.input_active_fg).bg(theme.input_active_bg))
         .block(
             Block::default()
                 .title("Document Path")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Theme::YELLOW))
-                .title_style(Style::default().fg(Theme::FG)),
+                .border_style(Style::default().fg(theme.yellow))
+                .title_style(Style::default().fg(theme.fg)),
         );
     frame.render_widget(input, chunks[0]);
 
     let help = Paragraph::new("Enter: confirm | Esc: cancel | Backspace: delete")
-        .style(Style::default().fg(Theme::FG))
+        .style(Style::default().fg(theme.fg))
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Theme::MUTED)),
+                .border_style(Style::default().fg(theme.muted)),
         );
     frame.render_widget(help, chunks[1]);
 
     let note = Paragraph::new("Path is required before save/reload/inspect can run.")
-        .style(Style::default().fg(Theme::FG))
+        .style(Style::default().fg(theme.fg))
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Theme::MUTED)),
+                .border_style(Style::default().fg(theme.muted)),
         );
     frame.render_widget(note, chunks[2]);
 }
 
-fn render_exit_popup(area: Rect, frame: &mut ratatui::Frame) {
+fn render_exit_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
+    let theme = palette(app.theme_kind);
+
     let popup_area = centered_rect(40, 20, area);
     frame.render_widget(Clear, popup_area);
 
     let popup = Paragraph::new("Exit without further changes? (y/n)")
-        .style(Style::default().fg(Theme::FG).bg(Theme::BG))
+        .style(Style::default().fg(theme.fg).bg(theme.bg))
         .block(
             Block::default()
                 .title("Confirm Exit")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Theme::MUTED))
-                .title_style(Style::default().fg(Theme::FG).add_modifier(Modifier::BOLD)),
+                .border_style(Style::default().fg(theme.muted))
+                .title_style(Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)),
         );
     frame.render_widget(popup, popup_area);
 }
