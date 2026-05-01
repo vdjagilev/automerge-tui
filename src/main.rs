@@ -2,7 +2,6 @@ use std::env;
 use std::io;
 
 use anyhow::{Context, Result};
-use automerge::{Automerge, ChangeHash, ROOT, ReadDoc, ScalarValue, Value};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
@@ -15,15 +14,18 @@ use ratatui::Terminal;
 
 mod domain;
 mod domain_logic;
+mod input_main;
+mod inspect;
 mod persistence;
 mod state;
 mod theme;
 
 use domain::{EntryKind, RootEntry, RootValue, ValueType};
 use domain_logic::{
-    build_prop_value, normalize_list_keys, parse_list_index_key, prop_value_to_editor,
-    root_entry_display,
+    build_prop_value, normalize_list_keys, prop_value_to_editor, root_entry_display,
 };
+use input_main::{map_main_key_to_action, MainAction};
+use inspect::{load_inspect_rows_from_bytes, load_inspect_rows_from_path};
 use persistence::{build_preview_doc_bytes, create_file_with_props, load_editable_properties_from_path};
 use state::{App, CurrentScreen, EditingField, InspectMode, PathPromptAction};
 use theme::{load_initial_theme, palette, save_theme_to_config};
@@ -85,237 +87,6 @@ fn parse_initial_path(args: &[String]) -> Option<String> {
     }
 }
 
-fn load_inspect_rows_from_path(
-    path: &str,
-    nav_path: &[String],
-    selected_key: Option<&str>,
-    inspect_mode: InspectMode,
-    inspect_version_index: usize,
-) -> Result<(Vec<String>, usize)> {
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("Failed to read Automerge file at {path}"))?;
-    load_inspect_rows_from_bytes(
-        &bytes,
-        nav_path,
-        selected_key,
-        inspect_mode,
-        inspect_version_index,
-    )
-}
-
-fn load_inspect_rows_from_bytes(
-    bytes: &[u8],
-    nav_path: &[String],
-    selected_key: Option<&str>,
-    inspect_mode: InspectMode,
-    inspect_version_index: usize,
-) -> Result<(Vec<String>, usize)> {
-    let doc = Automerge::load(&bytes).context("Failed to decode Automerge document")?;
-    load_inspect_rows_from_doc(&doc, nav_path, selected_key, inspect_mode, inspect_version_index)
-}
-
-fn load_inspect_rows_from_doc(
-    doc: &Automerge,
-    nav_path: &[String],
-    selected_key: Option<&str>,
-    inspect_mode: InspectMode,
-    inspect_version_index: usize,
-) -> Result<(Vec<String>, usize)> {
-    let changes = doc.get_changes(&[]);
-    let version_count = changes.len() + 1;
-    let version_idx = inspect_version_index.min(changes.len());
-    let selected_change_pos = if version_idx == 0 {
-        None
-    } else {
-        Some(changes.len() - version_idx)
-    };
-    let version_heads: Option<Vec<ChangeHash>> = if version_idx == 0 {
-        None
-    } else {
-        selected_change_pos.map(|pos| vec![changes[pos].hash()])
-    };
-    let version_label = if version_idx == 0 {
-        String::from("current-heads")
-    } else {
-        format!("change-{}", version_idx)
-    };
-
-    let mut rows = Vec::new();
-    rows.push(format!(
-        "=== Automerge Inspect ({}, {}) ===",
-        inspect_mode.as_str(),
-        version_label
-    ));
-
-    let mut target_segments = nav_path.to_vec();
-    if let Some(key) = selected_key {
-        target_segments.push(key.to_string());
-    }
-    let target_path = if target_segments.is_empty() {
-        String::from("root")
-    } else {
-        format!("root/{}", target_segments.join("/"))
-    };
-    rows.push(format!("Target path: {target_path}"));
-    rows.push(format!("Version index: {version_idx}/{}", changes.len()));
-
-    let stats = doc.stats();
-    rows.push(format!("Doc stats: ops={}", stats.num_ops));
-
-    let heads = version_heads.clone().unwrap_or_else(|| doc.get_heads());
-    rows.push(format!("Heads ({}):", heads.len()));
-    for head in &heads {
-        rows.push(format!("  {:?}", head));
-    }
-
-    rows.push(format!("Changes available: {}", changes.len()));
-
-    if let Some(selected_key) = selected_key {
-        rows.push(String::new());
-        rows.push(String::from("--- Highlighted Value Snapshot ---"));
-
-        let parent_obj = resolve_obj_at_heads(&doc, nav_path, version_heads.as_deref())?;
-        match parent_obj {
-            Some(parent_obj) => {
-                let current = if let Some(heads) = version_heads.as_deref() {
-                    get_prop_at_dynamic(doc, &parent_obj, selected_key, heads)?
-                } else {
-                    get_prop_dynamic(doc, &parent_obj, selected_key)?
-                };
-                let all_conflicts = if let Some(heads) = version_heads.as_deref() {
-                    get_all_prop_at_dynamic(doc, &parent_obj, selected_key, heads)?
-                } else {
-                    get_all_prop_dynamic(doc, &parent_obj, selected_key)?
-                };
-
-                if let Some((value, exid)) = current {
-                    rows.push(format!("Selected key: {selected_key}"));
-                    rows.push(format!("Resolved id: {exid}"));
-                    rows.push(format!("Value: {}", format_value(value)));
-                } else {
-                    rows.push(format!("Selected key '{selected_key}' not found at chosen version"));
-                }
-                rows.push(format!("Conflict values: {}", all_conflicts.len()));
-                for (idx, (value, exid)) in all_conflicts.iter().enumerate() {
-                    rows.push(format!("  conflict[{idx}] id={exid} value={}", format_value(value.clone())));
-                }
-            }
-            None => {
-                rows.push(String::from("Could not resolve parent path for highlighted selection"));
-            }
-        }
-
-        if inspect_mode == InspectMode::Debug {
-            rows.push(String::new());
-            rows.push(String::from("--- Highlighted Value Timeline (By Change Head) ---"));
-
-            let mut previous_snapshot = String::new();
-            let mut has_previous = false;
-            for (idx, change) in changes.iter().enumerate().rev() {
-                let one_head = [change.hash()];
-                let snapshot = value_snapshot_for_heads(doc, nav_path, selected_key, &one_head)?;
-                let changed = !has_previous || snapshot != previous_snapshot;
-                let marker = if changed { "*" } else { " " };
-                let display_version = changes.len() - idx;
-                let selected_marker = if version_idx == display_version {
-                    "<selected>"
-                } else {
-                    ""
-                };
-
-                rows.push(format!(
-                    "{} v#{} {} hash={:?} seq={} actor={} ts={} deps={} start_op={} max_op={} ops={}",
-                    marker,
-                    display_version,
-                    selected_marker,
-                    change.hash(),
-                    change.seq(),
-                    change.actor_id(),
-                    change.timestamp(),
-                    change.deps().len(),
-                    change.start_op(),
-                    change.max_op(),
-                    change.len(),
-                ));
-                rows.push(format!("    value={snapshot}"));
-                if let Some(message) = change.message() {
-                    rows.push(format!("    message={message}"));
-                }
-                if !change.deps().is_empty() {
-                    rows.push(format!("    deps={:?}", change.deps()));
-                }
-
-                previous_snapshot = snapshot;
-                has_previous = true;
-            }
-        }
-    } else {
-        rows.push(String::new());
-        rows.push(String::from("No highlighted entry at this level; showing root summary."));
-        if let Some(heads) = version_heads.as_deref() {
-            rows.extend(read_root_rows_at(doc, heads)?);
-        } else {
-            rows.extend(read_root_rows(doc)?);
-        }
-    }
-
-    if inspect_mode == InspectMode::Debug {
-        rows.push(String::new());
-        rows.push(String::from("--- Full Change Metadata ---"));
-        for (idx, change) in changes.iter().enumerate().rev() {
-            let display_version = changes.len() - idx;
-            let selected_marker = if version_idx == display_version {
-                " <selected>"
-            } else {
-                ""
-            };
-            rows.push(format!(
-                "v#{}{} hash={:?} seq={} actor={} ts={} deps={} start_op={} max_op={} ops={} raw_bytes={} extra_bytes={}",
-                display_version,
-                selected_marker,
-                change.hash(),
-                change.seq(),
-                change.actor_id(),
-                change.timestamp(),
-                change.deps().len(),
-                change.start_op(),
-                change.max_op(),
-                change.len(),
-                change.raw_bytes().len(),
-                change.extra_bytes().len(),
-            ));
-            if let Some(message) = change.message() {
-                rows.push(format!("  message={message}"));
-            }
-            if !change.deps().is_empty() {
-                rows.push(format!("  deps={:?}", change.deps()));
-            }
-        }
-    } else if version_idx > 0 {
-        if let Some(pos) = selected_change_pos {
-            let change = &changes[pos];
-            rows.push(String::new());
-            rows.push(String::from("--- Selected Version Metadata ---"));
-            rows.push(format!(
-                "hash={:?} seq={} actor={} ts={} deps={} start_op={} max_op={} ops={}",
-                change.hash(),
-                change.seq(),
-                change.actor_id(),
-                change.timestamp(),
-                change.deps().len(),
-                change.start_op(),
-                change.max_op(),
-                change.len(),
-            ));
-            if let Some(message) = change.message() {
-                rows.push(format!("message={message}"));
-            }
-        }
-    }
-
-    Ok((rows, version_count))
-}
-
 fn run_tui(app: &mut App) -> Result<()> {
     enable_raw_mode().context("Failed to enable terminal raw mode")?;
     let mut stdout = io::stdout();
@@ -367,46 +138,38 @@ fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Re
 }
 
 fn handle_main_keys(app: &mut App, code: KeyCode) {
-    match code {
-        KeyCode::Char('q') => app.enter_exit_prompt(),
-        KeyCode::Char('r') => app.reload_properties_from_disk(),
-        KeyCode::Char('s') => app.save_properties_to_disk(),
-        KeyCode::Char('i') => app.open_inspect(),
-        KeyCode::Char('T') => app.toggle_theme(),
-        KeyCode::Char('p') => app.request_path_for(PathPromptAction::Save),
-        KeyCode::Char('e') => app.start_new_pair_editing(),
-        KeyCode::Enter => app.start_edit_selected_pair(),
-        KeyCode::Delete => app.remove_selected_property(),
-        KeyCode::Char('b') => app.navigate_up_level(),
-        KeyCode::Esc => {
-            if !app.nav_path.is_empty() {
-                app.navigate_up_level();
-            }
-        }
-        KeyCode::Up => {
+    let Some(action) = map_main_key_to_action(app, code) else {
+        return;
+    };
+
+    match action {
+        MainAction::EnterExitPrompt => app.enter_exit_prompt(),
+        MainAction::ReloadFromDisk => app.reload_properties_from_disk(),
+        MainAction::SaveToDisk => app.save_properties_to_disk(),
+        MainAction::OpenInspect => app.open_inspect(),
+        MainAction::ToggleTheme => app.toggle_theme(),
+        MainAction::RequestPathPrompt => app.request_path_for(PathPromptAction::Save),
+        MainAction::StartNewPairEditing => app.start_new_pair_editing(),
+        MainAction::StartEditSelectedPair => app.start_edit_selected_pair(),
+        MainAction::RemoveSelectedProperty => app.remove_selected_property(),
+        MainAction::NavigateUpLevel => app.navigate_up_level(),
+        MainAction::MoveSelectionUp => {
             app.selected_property = app.selected_property.saturating_sub(1);
         }
-        KeyCode::Down => {
+        MainAction::MoveSelectionDown => {
             if app.current_entries().is_some_and(|entries| !entries.is_empty()) {
                 let max = app.current_entries().map(|entries| entries.len().saturating_sub(1)).unwrap_or(0);
                 app.selected_property = (app.selected_property + 1).min(max);
             }
         }
-        KeyCode::Backspace => {
-            if !app.nav_path.is_empty() {
-                app.navigate_up_level();
-            } else {
-                app.path_input.pop();
-                app.loaded_from_path = None;
-            }
+        MainAction::BackspacePath => {
+            app.path_input.pop();
+            app.loaded_from_path = None;
         }
-        KeyCode::Char(ch) => {
-            if app.nav_path.is_empty() {
-                app.path_input.push(ch);
-                app.loaded_from_path = None;
-            }
+        MainAction::AppendPathChar(ch) => {
+            app.path_input.push(ch);
+            app.loaded_from_path = None;
         }
-        _ => {}
     }
 }
 
@@ -1133,97 +896,6 @@ fn entries_mut_at_path<'a>(
     }
 }
 
-fn get_prop_dynamic<'a>(
-    doc: &'a Automerge,
-    obj: &automerge::ObjId,
-    key: &str,
-) -> Result<Option<(Value<'a>, automerge::ObjId)>> {
-    if let Some(index) = parse_list_index_key(key) {
-        Ok(doc.get(obj, index)?)
-    } else {
-        Ok(doc.get(obj, key)?)
-    }
-}
-
-fn get_prop_at_dynamic<'a>(
-    doc: &'a Automerge,
-    obj: &automerge::ObjId,
-    key: &str,
-    heads: &[ChangeHash],
-) -> Result<Option<(Value<'a>, automerge::ObjId)>> {
-    if let Some(index) = parse_list_index_key(key) {
-        Ok(doc.get_at(obj, index, heads)?)
-    } else {
-        Ok(doc.get_at(obj, key, heads)?)
-    }
-}
-
-fn get_all_prop_dynamic<'a>(
-    doc: &'a Automerge,
-    obj: &automerge::ObjId,
-    key: &str,
-) -> Result<Vec<(Value<'a>, automerge::ObjId)>> {
-    if let Some(index) = parse_list_index_key(key) {
-        Ok(doc.get_all(obj, index)?)
-    } else {
-        Ok(doc.get_all(obj, key)?)
-    }
-}
-
-fn get_all_prop_at_dynamic<'a>(
-    doc: &'a Automerge,
-    obj: &automerge::ObjId,
-    key: &str,
-    heads: &[ChangeHash],
-) -> Result<Vec<(Value<'a>, automerge::ObjId)>> {
-    if let Some(index) = parse_list_index_key(key) {
-        Ok(doc.get_all_at(obj, index, heads)?)
-    } else {
-        Ok(doc.get_all_at(obj, key, heads)?)
-    }
-}
-
-fn resolve_obj_at_heads(
-    doc: &Automerge,
-    nav_path: &[String],
-    heads: Option<&[ChangeHash]>,
-) -> Result<Option<automerge::ObjId>> {
-    let mut current = ROOT;
-
-    for segment in nav_path {
-        let value = if let Some(heads) = heads {
-            get_prop_at_dynamic(doc, &current, segment, heads)?
-        } else {
-            get_prop_dynamic(doc, &current, segment)?
-        };
-
-        match value {
-            Some((Value::Object(_), id)) => current = id,
-            Some((_, _)) => return Ok(None),
-            None => return Ok(None),
-        }
-    }
-
-    Ok(Some(current))
-}
-
-fn value_snapshot_for_heads(
-    doc: &Automerge,
-    nav_path: &[String],
-    selected_key: &str,
-    heads: &[ChangeHash],
-) -> Result<String> {
-    let Some(parent_obj) = resolve_obj_at_heads(doc, nav_path, Some(heads))? else {
-        return Ok(String::from("<parent-missing>"));
-    };
-
-    let Some((value, id)) = get_prop_at_dynamic(doc, &parent_obj, selected_key, heads)? else {
-        return Ok(String::from("<missing>"));
-    };
-
-    Ok(format!("id={id} value={}", format_value(value)))
-}
-
 fn render(area: Rect, frame: &mut ratatui::Frame, app: &App) {
     let theme = palette(app.theme_kind);
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
@@ -1440,20 +1112,6 @@ fn render_inspect(area: Rect, frame: &mut ratatui::Frame, app: &App) {
             .border_style(Style::default().fg(theme.muted)),
     );
     frame.render_widget(key_footer, footer_chunks[1]);
-}
-
-fn read_root_rows_at(doc: &Automerge, heads: &[ChangeHash]) -> Result<Vec<String>> {
-    let mut rows = Vec::new();
-
-    for entry in doc.map_range_at(ROOT, .., heads) {
-        let key = entry.key.to_string();
-        let id = entry.id();
-        let value_text = format_value(entry.value.into_value());
-        rows.push(format!("{key}: {value_text} [{id}]"));
-    }
-
-    rows.sort();
-    Ok(rows)
 }
 
 fn render_editing_popup(area: Rect, frame: &mut ratatui::Frame, app: &App) {
@@ -1674,40 +1332,3 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
-fn read_root_rows(doc: &Automerge) -> Result<Vec<String>> {
-    let mut rows = Vec::new();
-
-    for entry in doc.map_range(ROOT, ..) {
-        let key = entry.key.to_string();
-        let id = entry.id();
-        let value_text = format_value(entry.value.into_value());
-        rows.push(format!("{key}: {value_text} [{id}]"));
-    }
-
-    rows.sort();
-    Ok(rows)
-}
-
-fn format_value(value: Value<'_>) -> String {
-    match value {
-        Value::Object(obj_type) => format!("<{obj_type:?}>"),
-        Value::Scalar(scalar) => format_scalar(scalar.into_owned()),
-    }
-}
-
-fn format_scalar(value: ScalarValue) -> String {
-    match value {
-        ScalarValue::Null => "null (Null)".to_string(),
-        ScalarValue::Boolean(v) => format!("{v} (Bool)"),
-        ScalarValue::Bytes(v) => format!("{} bytes (Bytes)", v.len()),
-        ScalarValue::Counter(v) => format!("{} (Counter)", v),
-        ScalarValue::F64(v) => format!("{v} (F64)"),
-        ScalarValue::Int(v) => format!("{v} (Int)"),
-        ScalarValue::Str(v) => format!("\"{v}\" (Str)"),
-        ScalarValue::Timestamp(v) => format!("{v} (Timestamp ms)"),
-        ScalarValue::Uint(v) => format!("{v} (Uint)"),
-        ScalarValue::Unknown { type_code, bytes } => {
-            format!("unknown type {type_code} ({} bytes)", bytes.len())
-        }
-    }
-}
