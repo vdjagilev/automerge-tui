@@ -1,7 +1,6 @@
 use std::env;
 use std::io;
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use automerge::transaction::Transactable;
@@ -11,327 +10,23 @@ use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Terminal;
 
-#[derive(Clone, Copy)]
-struct Palette {
-    bg: Color,
-    fg: Color,
-    muted: Color,
-    disabled: Color,
-    green: Color,
-    yellow: Color,
-    cyan: Color,
-    orange: Color,
-    purple: Color,
-    selection_bg: Color,
-    input_active_bg: Color,
-    input_active_fg: Color,
-}
+mod domain;
+mod domain_logic;
+mod state;
+mod theme;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ThemeKind {
-    Monokai,
-    TokyoMidnight,
-}
-
-impl ThemeKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            ThemeKind::Monokai => "Monokai",
-            ThemeKind::TokyoMidnight => "Tokyo Midnight",
-        }
-    }
-
-    fn toggled(self) -> Self {
-        match self {
-            ThemeKind::Monokai => ThemeKind::TokyoMidnight,
-            ThemeKind::TokyoMidnight => ThemeKind::Monokai,
-        }
-    }
-
-    fn from_raw(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "monokai" => Some(ThemeKind::Monokai),
-            "tokyo-midnight" | "tokyo_midnight" | "tokyomidnight" | "tokyo midnight" => {
-                Some(ThemeKind::TokyoMidnight)
-            }
-            _ => None,
-        }
-    }
-
-    fn as_config_value(self) -> &'static str {
-        match self {
-            ThemeKind::Monokai => "monokai",
-            ThemeKind::TokyoMidnight => "tokyo-midnight",
-        }
-    }
-}
-
-const THEME_ENV_VAR: &str = "AUTOMERGE_TUI_THEME";
-
-fn theme_config_path() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-        let xdg = xdg.trim();
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("automerge-tui").join("theme"));
-        }
-    }
-
-    env::var("HOME")
-        .ok()
-        .map(|home| PathBuf::from(home).join(".config").join("automerge-tui").join("theme"))
-}
-
-fn load_theme_from_config() -> Option<ThemeKind> {
-    let path = theme_config_path()?;
-    let raw = std::fs::read_to_string(path).ok()?;
-    ThemeKind::from_raw(&raw)
-}
-
-fn load_initial_theme() -> ThemeKind {
-    if let Ok(raw) = env::var(THEME_ENV_VAR) {
-        if let Some(theme) = ThemeKind::from_raw(&raw) {
-            return theme;
-        }
-    }
-
-    load_theme_from_config().unwrap_or(ThemeKind::Monokai)
-}
-
-fn save_theme_to_config(theme: ThemeKind) -> Result<()> {
-    let Some(path) = theme_config_path() else {
-        anyhow::bail!("Could not resolve config directory");
-    };
-
-    let Some(parent) = path.parent() else {
-        anyhow::bail!("Could not resolve config parent directory");
-    };
-
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("Failed to create config directory at {}", parent.display()))?;
-    std::fs::write(&path, theme.as_config_value())
-        .with_context(|| format!("Failed to write theme config at {}", path.display()))?;
-    Ok(())
-}
-
-fn palette(theme: ThemeKind) -> Palette {
-    match theme {
-        ThemeKind::Monokai => Palette {
-            bg: Color::Rgb(39, 40, 34),
-            fg: Color::Rgb(248, 248, 242),
-            muted: Color::Rgb(117, 113, 94),
-            disabled: Color::Rgb(97, 94, 84),
-            green: Color::Rgb(166, 226, 46),
-            yellow: Color::Rgb(230, 219, 116),
-            cyan: Color::Rgb(102, 217, 239),
-            orange: Color::Rgb(253, 151, 31),
-            purple: Color::Rgb(174, 129, 255),
-            selection_bg: Color::Rgb(73, 72, 62),
-            input_active_bg: Color::Rgb(230, 219, 116),
-            input_active_fg: Color::Rgb(39, 40, 34),
-        },
-        ThemeKind::TokyoMidnight => Palette {
-            bg: Color::Rgb(26, 27, 38),
-            fg: Color::Rgb(192, 202, 245),
-            muted: Color::Rgb(86, 95, 137),
-            disabled: Color::Rgb(65, 72, 104),
-            green: Color::Rgb(158, 206, 106),
-            yellow: Color::Rgb(224, 175, 104),
-            cyan: Color::Rgb(125, 207, 255),
-            orange: Color::Rgb(255, 158, 100),
-            purple: Color::Rgb(187, 154, 247),
-            selection_bg: Color::Rgb(41, 46, 66),
-            input_active_bg: Color::Rgb(41, 46, 66),
-            input_active_fg: Color::Rgb(224, 175, 104),
-        },
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CurrentScreen {
-    Main,
-    Editing,
-    PathPrompt,
-    Inspect,
-    Exiting,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PathPromptAction {
-    Reload,
-    Save,
-    Inspect,
-}
-
-impl PathPromptAction {
-    fn as_str(self) -> &'static str {
-        match self {
-            PathPromptAction::Reload => "reload",
-            PathPromptAction::Save => "save",
-            PathPromptAction::Inspect => "inspect",
-        }
-    }
-
-    fn title_str(self) -> &'static str {
-        match self {
-            PathPromptAction::Reload => "Path Required (reload)",
-            PathPromptAction::Save => "Path Required (save)",
-            PathPromptAction::Inspect => "Path Required (inspect)",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EditingField {
-    Key,
-    Kind,
-    Type,
-    Value,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EntryKind {
-    Scalar,
-    Text,
-    Map,
-    List,
-}
-
-impl EntryKind {
-    const ALL: [EntryKind; 4] = [EntryKind::Scalar, EntryKind::Text, EntryKind::Map, EntryKind::List];
-
-    fn as_str(self) -> &'static str {
-        match self {
-            EntryKind::Scalar => "scalar",
-            EntryKind::Text => "text",
-            EntryKind::Map => "map",
-            EntryKind::List => "list",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ValueType {
-    Auto,
-    Str,
-    Int,
-    Uint,
-    F64,
-    Bool,
-    Null,
-    Timestamp,
-    Counter,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InspectMode {
-    Simple,
-    Debug,
-}
-
-impl InspectMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            InspectMode::Simple => "simple",
-            InspectMode::Debug => "debug",
-        }
-    }
-}
-
-impl ValueType {
-    const ALL: [ValueType; 9] = [
-        ValueType::Auto,
-        ValueType::Str,
-        ValueType::Int,
-        ValueType::Uint,
-        ValueType::F64,
-        ValueType::Bool,
-        ValueType::Null,
-        ValueType::Timestamp,
-        ValueType::Counter,
-    ];
-
-    fn as_str(self) -> &'static str {
-        match self {
-            ValueType::Auto => "auto",
-            ValueType::Str => "str",
-            ValueType::Int => "int",
-            ValueType::Uint => "uint",
-            ValueType::F64 => "f64",
-            ValueType::Bool => "bool",
-            ValueType::Null => "null",
-            ValueType::Timestamp => "timestamp",
-            ValueType::Counter => "counter",
-        }
-    }
-}
-
-struct App {
-    current_screen: CurrentScreen,
-    previous_screen: CurrentScreen,
-
-    path_input: String,
-    entries: Vec<RootEntry>,
-    nav_path: Vec<String>,
-    nav_is_list_stack: Vec<bool>,
-    nav_selection_stack: Vec<usize>,
-    selected_property: usize,
-    loaded_from_path: Option<String>,
-
-    key_input: String,
-    value_input: String,
-    editing_kind: EntryKind,
-    editing_index: Option<usize>,
-    value_type: ValueType,
-    currently_editing: Option<EditingField>,
-
-    inspect_rows: Vec<String>,
-    inspect_scroll: u16,
-    inspect_mode: InspectMode,
-    inspect_version_index: usize,
-    inspect_version_count: usize,
-    inspect_target_nav_path: Vec<String>,
-    inspect_target_key: Option<String>,
-    inspect_doc_bytes: Vec<u8>,
-
-    path_prompt_input: String,
-    path_prompt_action: Option<PathPromptAction>,
-
-    status: String,
-    should_quit: bool,
-    theme_kind: ThemeKind,
-}
-
-#[derive(Clone)]
-enum PropValue {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Uint(u64),
-    Float(f64),
-    Timestamp(i64),
-    Counter(i64),
-    Str(String),
-}
-
-#[derive(Clone)]
-enum RootValue {
-    Scalar(PropValue),
-    Map(Vec<RootEntry>),
-    List(Vec<RootEntry>),
-    Text(String),
-    Table(Vec<RootEntry>),
-}
-
-#[derive(Clone)]
-struct RootEntry {
-    key: String,
-    value: RootValue,
-}
+use domain::{EntryKind, PropValue, RootEntry, RootValue, ValueType};
+use domain_logic::{
+    build_prop_value, normalize_list_keys, parse_list_index_key, prop_value_to_editor,
+    root_entry_display,
+};
+use state::{App, CurrentScreen, EditingField, InspectMode, PathPromptAction};
+use theme::{load_initial_theme, palette, save_theme_to_config};
 
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
@@ -674,46 +369,6 @@ fn sync_root_keys(doc: &mut AutoCommit, entries: &[RootEntry]) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn infer_value(raw: &str) -> PropValue {
-    if raw.eq_ignore_ascii_case("null") {
-        return PropValue::Null;
-    }
-    if let Ok(v) = parse_bool(raw) {
-        return PropValue::Bool(v);
-    }
-    if let Ok(v) = raw.parse::<i64>() {
-        return PropValue::Int(v);
-    }
-    if let Ok(v) = raw.parse::<f64>() {
-        return PropValue::Float(v);
-    }
-
-    let stripped = strip_matching_quotes(raw);
-    PropValue::Str(stripped.to_string())
-}
-
-fn parse_bool(raw: &str) -> Result<bool> {
-    if raw.eq_ignore_ascii_case("true") {
-        Ok(true)
-    } else if raw.eq_ignore_ascii_case("false") {
-        Ok(false)
-    } else {
-        anyhow::bail!("boolean must be true or false")
-    }
-}
-
-fn strip_matching_quotes(raw: &str) -> &str {
-    let bytes = raw.as_bytes();
-    if raw.len() >= 2 {
-        let first = bytes[0] as char;
-        let last = bytes[raw.len() - 1] as char;
-        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
-            return &raw[1..raw.len() - 1];
-        }
-    }
-    raw
 }
 
 fn put_root_value(doc: &mut AutoCommit, key: &str, value: PropValue) -> Result<()> {
@@ -1076,41 +731,6 @@ fn handle_editing_keys(app: &mut App, code: KeyCode) {
             None => {}
         },
         _ => {}
-    }
-}
-
-fn build_prop_value(value_input: &str, value_type: ValueType) -> Result<PropValue> {
-    let raw = value_input.trim();
-
-    let value = match value_type {
-        ValueType::Auto => infer_value(raw),
-        ValueType::Str => PropValue::Str(raw.to_string()),
-        ValueType::Int => PropValue::Int(raw.parse::<i64>().context("Expected int")?),
-        ValueType::Uint => PropValue::Uint(raw.parse::<u64>().context("Expected uint")?),
-        ValueType::F64 => PropValue::Float(raw.parse::<f64>().context("Expected f64")?),
-        ValueType::Bool => PropValue::Bool(parse_bool(raw).context("Expected bool (true/false)")?),
-        ValueType::Null => PropValue::Null,
-        ValueType::Timestamp => {
-            PropValue::Timestamp(raw.parse::<i64>().context("Expected timestamp as i64")?)
-        }
-        ValueType::Counter => {
-            PropValue::Counter(raw.parse::<i64>().context("Expected counter as i64")?)
-        }
-    };
-
-    Ok(value)
-}
-
-fn prop_value_to_editor(value: &PropValue) -> (ValueType, String) {
-    match value {
-        PropValue::Null => (ValueType::Null, String::new()),
-        PropValue::Bool(v) => (ValueType::Bool, v.to_string()),
-        PropValue::Int(v) => (ValueType::Int, v.to_string()),
-        PropValue::Uint(v) => (ValueType::Uint, v.to_string()),
-        PropValue::Float(v) => (ValueType::F64, v.to_string()),
-        PropValue::Timestamp(v) => (ValueType::Timestamp, v.to_string()),
-        PropValue::Counter(v) => (ValueType::Counter, v.to_string()),
-        PropValue::Str(v) => (ValueType::Str, v.clone()),
     }
 }
 
@@ -1809,26 +1429,6 @@ fn scalar_to_root_value(value: ScalarValue) -> Option<PropValue> {
     }
 }
 
-fn root_entry_display(entry: &RootEntry) -> String {
-    let value_text = match &entry.value {
-        RootValue::Scalar(v) => match v {
-            PropValue::Null => "null".to_string(),
-            PropValue::Bool(v) => v.to_string(),
-            PropValue::Int(v) => format!("int:{v}"),
-            PropValue::Uint(v) => format!("uint:{v}"),
-            PropValue::Float(v) => format!("f64:{v}"),
-            PropValue::Timestamp(v) => format!("timestamp:{v}"),
-            PropValue::Counter(v) => format!("counter:{v}"),
-            PropValue::Str(v) => format!("str:{v}"),
-        },
-        RootValue::Map(children) => format!("<Map:{}>", children.len()),
-        RootValue::List(children) => format!("<List:{}>", children.len()),
-        RootValue::Text(text) => format!("<Text:{} chars>", text.len()),
-        RootValue::Table(children) => format!("<Table:{}>", children.len()),
-    };
-    format!("{}={}", entry.key, value_text)
-}
-
 fn entries_at_path<'a>(entries: &'a Vec<RootEntry>, path: &[String]) -> Option<&'a Vec<RootEntry>> {
     if path.is_empty() {
         return Some(entries);
@@ -1860,18 +1460,6 @@ fn entries_mut_at_path<'a>(
         }
         _ => None,
     }
-}
-
-fn normalize_list_keys(entries: &mut [RootEntry]) {
-    for (idx, entry) in entries.iter_mut().enumerate() {
-        entry.key = format!("[{idx}]");
-    }
-}
-
-fn parse_list_index_key(key: &str) -> Option<usize> {
-    key.strip_prefix('[')
-        .and_then(|v| v.strip_suffix(']'))
-        .and_then(|v| v.parse::<usize>().ok())
 }
 
 fn get_prop_dynamic<'a>(
