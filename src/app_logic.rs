@@ -588,3 +588,89 @@ fn entries_mut_at_path<'a>(
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::domain::{EntryKind, RootEntry, RootValue, ValueType};
+    use crate::state::{App, CurrentScreen, EditingField, InspectMode};
+    use crate::theme::ThemeKind;
+
+    fn test_app() -> App {
+        App {
+            current_screen: CurrentScreen::Main,
+            previous_screen: CurrentScreen::Main,
+            path_input: String::new(),
+            entries: vec![RootEntry {
+                key: String::from("obj"),
+                value: RootValue::Map(Vec::new()),
+            }],
+            nav_path: Vec::new(),
+            nav_is_list_stack: Vec::new(),
+            nav_selection_stack: Vec::new(),
+            selected_property: 0,
+            loaded_from_path: None,
+            key_input: String::new(),
+            value_input: String::new(),
+            editing_kind: EntryKind::Scalar,
+            editing_index: None,
+            value_type: ValueType::Auto,
+            currently_editing: None,
+            inspect_rows: Vec::new(),
+            inspect_scroll: 0,
+            inspect_mode: InspectMode::Debug,
+            inspect_version_index: 0,
+            inspect_version_count: 1,
+            inspect_target_nav_path: Vec::new(),
+            inspect_target_key: None,
+            inspect_doc_bytes: Vec::new(),
+            path_prompt_input: String::new(),
+            path_prompt_action: None,
+            status: String::new(),
+            should_quit: false,
+            theme_kind: ThemeKind::Monokai,
+        }
+    }
+
+    #[test]
+    fn navigate_up_level_restores_previous_selection() {
+        let mut app = test_app();
+        app.nav_path = vec![String::from("obj")];
+        app.nav_is_list_stack = vec![false];
+        app.nav_selection_stack = vec![7];
+        app.selected_property = 0;
+
+        app.navigate_up_level();
+
+        assert!(app.nav_path.is_empty());
+        assert_eq!(app.selected_property, 7);
+        assert_eq!(app.status, "Moved up one level");
+    }
+
+    #[test]
+    fn toggle_editing_field_scalar_path_progresses_key_kind_type_value() {
+        let mut app = test_app();
+        app.currently_editing = Some(EditingField::Key);
+        app.editing_kind = EntryKind::Scalar;
+
+        app.toggle_editing_field();
+        assert!(app.currently_editing == Some(EditingField::Kind));
+
+        app.toggle_editing_field();
+        assert!(app.currently_editing == Some(EditingField::Type));
+
+        app.toggle_editing_field();
+        assert!(app.currently_editing == Some(EditingField::Value));
+    }
+
+    #[test]
+    fn step_value_type_wraps_around() {
+        let mut app = test_app();
+        app.value_type = ValueType::Auto;
+
+        app.step_value_type(-1);
+        assert!(app.value_type == ValueType::Counter);
+
+        app.step_value_type(1);
+        assert!(app.value_type == ValueType::Auto);
+    }
+}

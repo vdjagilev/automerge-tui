@@ -334,3 +334,163 @@ fn scalar_to_root_value(value: ScalarValue) -> Option<PropValue> {
         ScalarValue::Unknown { .. } => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use automerge::{Automerge, ReadDoc, ROOT, ScalarValue, Value};
+
+    use super::{
+        build_preview_doc_bytes, create_file_with_props, load_editable_properties_from_path,
+    };
+    use crate::domain::{PropValue, RootEntry, RootValue};
+
+    fn temp_doc_path(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "automerge_tui_{label}_{}_{}.am",
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    fn find_root_entry<'a>(entries: &'a [RootEntry], key: &str) -> Option<&'a RootEntry> {
+        entries.iter().find(|entry| entry.key == key)
+    }
+
+    #[test]
+    fn create_and_load_roundtrip_preserves_supported_shapes() {
+        let path = temp_doc_path("roundtrip");
+        let path_str = path.to_string_lossy().to_string();
+        let entries = vec![
+            RootEntry {
+                key: String::from("title"),
+                value: RootValue::Scalar(PropValue::Str(String::from("doc"))),
+            },
+            RootEntry {
+                key: String::from("obj"),
+                value: RootValue::Map(vec![RootEntry {
+                    key: String::from("ok"),
+                    value: RootValue::Scalar(PropValue::Bool(true)),
+                }]),
+            },
+            RootEntry {
+                key: String::from("arr"),
+                value: RootValue::List(vec![
+                    RootEntry {
+                        key: String::from("ignored"),
+                        value: RootValue::Scalar(PropValue::Int(1)),
+                    },
+                    RootEntry {
+                        key: String::from("ignored2"),
+                        value: RootValue::Scalar(PropValue::Int(2)),
+                    },
+                ]),
+            },
+            RootEntry {
+                key: String::from("txt"),
+                value: RootValue::Text(String::from("hello")),
+            },
+        ];
+
+        create_file_with_props(&path_str, &entries).expect("create should succeed");
+        let (loaded, skipped) =
+            load_editable_properties_from_path(&path_str).expect("load should succeed");
+
+        assert_eq!(skipped, 0);
+        assert!(find_root_entry(&loaded, "title").is_some());
+        assert!(find_root_entry(&loaded, "obj").is_some());
+        assert!(find_root_entry(&loaded, "arr").is_some());
+        assert!(find_root_entry(&loaded, "txt").is_some());
+
+        let list_entry = find_root_entry(&loaded, "arr").expect("arr should be present");
+        if let RootValue::List(children) = &list_entry.value {
+            assert_eq!(children.len(), 2);
+            assert_eq!(children[0].key, "[0]");
+            assert_eq!(children[1].key, "[1]");
+        } else {
+            panic!("arr should load as list");
+        }
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn create_file_syncs_root_keys_and_removes_stale_entries() {
+        let path = temp_doc_path("sync_keys");
+        let path_str = path.to_string_lossy().to_string();
+
+        let first = vec![
+            RootEntry {
+                key: String::from("stale"),
+                value: RootValue::Scalar(PropValue::Int(1)),
+            },
+            RootEntry {
+                key: String::from("keep"),
+                value: RootValue::Scalar(PropValue::Int(2)),
+            },
+        ];
+        create_file_with_props(&path_str, &first).expect("first write should succeed");
+
+        let second = vec![RootEntry {
+            key: String::from("keep"),
+            value: RootValue::Scalar(PropValue::Int(9)),
+        }];
+        create_file_with_props(&path_str, &second).expect("second write should succeed");
+
+        let (loaded, skipped) =
+            load_editable_properties_from_path(&path_str).expect("load should succeed");
+        assert_eq!(skipped, 0);
+        assert!(find_root_entry(&loaded, "stale").is_none());
+
+        let keep = find_root_entry(&loaded, "keep").expect("keep should remain");
+        match &keep.value {
+            RootValue::Scalar(PropValue::Int(v)) => assert_eq!(*v, 9),
+            _ => panic!("keep should be int scalar"),
+        }
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn preview_bytes_apply_changes_without_touching_file() {
+        let path = temp_doc_path("preview_only");
+        let path_str = path.to_string_lossy().to_string();
+
+        let base = vec![RootEntry {
+            key: String::from("name"),
+            value: RootValue::Scalar(PropValue::Str(String::from("before"))),
+        }];
+        create_file_with_props(&path_str, &base).expect("base file should be written");
+        let before_bytes = std::fs::read(&path).expect("base bytes should exist");
+
+        let preview_entries = vec![RootEntry {
+            key: String::from("name"),
+            value: RootValue::Scalar(PropValue::Str(String::from("after"))),
+        }];
+        let preview_bytes =
+            build_preview_doc_bytes(&path_str, &preview_entries).expect("preview should build");
+        let after_bytes = std::fs::read(&path).expect("file should still exist");
+
+        assert_eq!(before_bytes, after_bytes);
+
+        let preview_doc = Automerge::load(&preview_bytes).expect("preview bytes should decode");
+        let value = preview_doc
+            .get(ROOT, "name")
+            .expect("read should succeed")
+            .expect("name should exist");
+        match value.0 {
+            Value::Scalar(s) => {
+                assert!(matches!(s.as_ref(), ScalarValue::Str(v) if v == "after"));
+            }
+            _ => panic!("name should be scalar string"),
+        }
+
+        let _ = std::fs::remove_file(path);
+    }
+}

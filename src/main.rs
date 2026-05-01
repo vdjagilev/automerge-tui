@@ -2,7 +2,7 @@ use std::env;
 use std::io;
 
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
@@ -11,6 +11,7 @@ use ratatui::Terminal;
 mod domain;
 mod domain_logic;
 mod app_logic;
+mod input_controller;
 mod input_dialog;
 mod input_editing;
 mod input_main;
@@ -22,13 +23,8 @@ mod theme;
 mod ui;
 
 use domain::{EntryKind, ValueType};
-use input_dialog::{
-    map_exit_key_to_action, map_path_prompt_key_to_action, ExitKeyAction, PathPromptKeyAction,
-};
-use input_editing::{map_editing_key_to_action, EditingAction};
-use input_main::{map_main_key_to_action, MainAction};
-use input_inspect::{map_inspect_key_to_action, InspectAction};
-use state::{App, CurrentScreen, EditingField, InspectMode, PathPromptAction};
+use input_controller::handle_key_event;
+use state::{App, CurrentScreen, InspectMode};
 use theme::load_initial_theme;
 
 fn main() -> Result<()> {
@@ -120,169 +116,5 @@ fn run_tui_loop(
     }
 
     Ok(())
-}
-
-fn handle_key_event(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<()> {
-    match app.current_screen {
-        CurrentScreen::Main => handle_main_keys(app, code),
-        CurrentScreen::Editing => handle_editing_keys(app, code),
-        CurrentScreen::PathPrompt => handle_path_prompt_keys(app, code),
-        CurrentScreen::Inspect => handle_inspect_keys(app, code),
-        CurrentScreen::Exiting => handle_exit_keys(app, code),
-    }
-
-    if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c')) {
-        app.should_quit = true;
-    }
-
-    Ok(())
-}
-
-fn handle_main_keys(app: &mut App, code: KeyCode) {
-    let Some(action) = map_main_key_to_action(app, code) else {
-        return;
-    };
-
-    match action {
-        MainAction::EnterExitPrompt => app.enter_exit_prompt(),
-        MainAction::ReloadFromDisk => app.reload_properties_from_disk(),
-        MainAction::SaveToDisk => app.save_properties_to_disk(),
-        MainAction::OpenInspect => app.open_inspect(),
-        MainAction::ToggleTheme => app.toggle_theme(),
-        MainAction::RequestPathPrompt => app.request_path_for(PathPromptAction::Save),
-        MainAction::StartNewPairEditing => app.start_new_pair_editing(),
-        MainAction::StartEditSelectedPair => app.start_edit_selected_pair(),
-        MainAction::RemoveSelectedProperty => app.remove_selected_property(),
-        MainAction::NavigateUpLevel => app.navigate_up_level(),
-        MainAction::MoveSelectionUp => {
-            app.selected_property = app.selected_property.saturating_sub(1);
-        }
-        MainAction::MoveSelectionDown => {
-            if app.current_entries().is_some_and(|entries| !entries.is_empty()) {
-                let max = app.current_entries().map(|entries| entries.len().saturating_sub(1)).unwrap_or(0);
-                app.selected_property = (app.selected_property + 1).min(max);
-            }
-        }
-        MainAction::BackspacePath => {
-            app.path_input.pop();
-            app.loaded_from_path = None;
-        }
-        MainAction::AppendPathChar(ch) => {
-            app.path_input.push(ch);
-            app.loaded_from_path = None;
-        }
-    }
-}
-
-fn handle_editing_keys(app: &mut App, code: KeyCode) {
-    let Some(action) = map_editing_key_to_action(app, code) else {
-        return;
-    };
-
-    match action {
-        EditingAction::Cancel => {
-            app.current_screen = CurrentScreen::Main;
-            app.currently_editing = None;
-            app.editing_index = None;
-            app.editing_kind = EntryKind::Scalar;
-            app.status = String::from("Editing canceled");
-        }
-        EditingAction::ToggleField => app.toggle_editing_field(),
-        EditingAction::SubmitOrAdvance => {
-            if matches!(app.currently_editing, Some(EditingField::Key)) {
-                app.currently_editing = Some(EditingField::Kind);
-            } else if matches!(app.currently_editing, Some(EditingField::Kind)) {
-                if app.editing_kind == EntryKind::Scalar {
-                    app.currently_editing = Some(EditingField::Type);
-                } else if app.editing_kind == EntryKind::Text {
-                    app.currently_editing = Some(EditingField::Value);
-                } else {
-                    app.commit_current_pair();
-                }
-            } else if matches!(app.currently_editing, Some(EditingField::Type)) {
-                app.currently_editing = Some(EditingField::Value);
-            } else {
-                app.commit_current_pair();
-            }
-        }
-        EditingAction::StepKind(delta) => app.step_editing_kind(delta),
-        EditingAction::StepType(delta) => app.step_value_type(delta),
-        EditingAction::BackspaceKey => {
-            app.key_input.pop();
-        }
-        EditingAction::BackspaceValue => {
-            app.value_input.pop();
-        }
-        EditingAction::SetKind(kind) => {
-            app.editing_kind = kind;
-        }
-        EditingAction::SetType(value_type) => {
-            app.value_type = value_type;
-        }
-        EditingAction::AppendKey(ch) => {
-            app.key_input.push(ch);
-        }
-        EditingAction::AppendValue(ch) => {
-            app.value_input.push(ch);
-        }
-    }
-}
-
-fn handle_inspect_keys(app: &mut App, code: KeyCode) {
-    let Some(action) = map_inspect_key_to_action(code) else {
-        return;
-    };
-
-    match action {
-        InspectAction::EnterExitPrompt => app.enter_exit_prompt(),
-        InspectAction::BackToMain => app.current_screen = CurrentScreen::Main,
-        InspectAction::ToggleTheme => app.toggle_theme(),
-        InspectAction::ToggleMode => app.toggle_inspect_mode(),
-        InspectAction::ResetVersion => app.reset_inspect_version(),
-        InspectAction::StepVersion(delta) => app.step_inspect_version(delta),
-        InspectAction::ScrollUp => {
-            app.inspect_scroll = app.inspect_scroll.saturating_sub(1);
-        }
-        InspectAction::ScrollDown => {
-            let max = app.inspect_rows.len().saturating_sub(1) as u16;
-            app.inspect_scroll = app.inspect_scroll.saturating_add(1).min(max);
-        }
-    }
-}
-
-fn handle_path_prompt_keys(app: &mut App, code: KeyCode) {
-    let Some(action) = map_path_prompt_key_to_action(code) else {
-        return;
-    };
-
-    match action {
-        PathPromptKeyAction::Cancel => {
-            app.current_screen = CurrentScreen::Main;
-            app.path_prompt_action = None;
-            app.status = String::from("Path prompt canceled");
-        }
-        PathPromptKeyAction::Submit => {
-            app.submit_path_prompt();
-        }
-        PathPromptKeyAction::Backspace => {
-            app.path_prompt_input.pop();
-        }
-        PathPromptKeyAction::AppendChar(ch) => {
-            app.path_prompt_input.push(ch);
-        }
-    }
-}
-
-fn handle_exit_keys(app: &mut App, code: KeyCode) {
-    let Some(action) = map_exit_key_to_action(code) else {
-        return;
-    };
-
-    match action {
-        ExitKeyAction::ConfirmExit => app.should_quit = true,
-        ExitKeyAction::CancelExit => {
-            app.current_screen = app.previous_screen;
-        }
-    }
 }
 

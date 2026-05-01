@@ -377,3 +377,90 @@ fn format_scalar(value: ScalarValue) -> String {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use automerge::transaction::Transactable;
+    use automerge::{AutoCommit, ROOT};
+
+    use super::load_inspect_rows_from_bytes;
+    use crate::state::InspectMode;
+
+    fn doc_bytes_with_scalar_versions() -> Vec<u8> {
+        let mut doc = AutoCommit::new();
+        doc.put(ROOT, "name", 1).expect("initial write should succeed");
+        doc.commit();
+        doc.put(ROOT, "name", 2).expect("second write should succeed");
+        doc.commit();
+        doc.save()
+    }
+
+    #[test]
+    fn inspect_rows_report_version_count_and_current_summary() {
+        let bytes = doc_bytes_with_scalar_versions();
+
+        let (rows, version_count) = load_inspect_rows_from_bytes(
+            &bytes,
+            &[],
+            None,
+            InspectMode::Simple,
+            0,
+        )
+        .expect("inspect load should succeed");
+
+        assert_eq!(version_count, 3);
+        assert!(rows.iter().any(|row| row.contains("Version index: 0/2")));
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("No highlighted entry at this level")));
+        assert!(rows.iter().any(|row| row.contains("name: 2 (Int)")));
+    }
+
+    #[test]
+    fn inspect_rows_selected_value_reflects_historical_versions() {
+        let bytes = doc_bytes_with_scalar_versions();
+
+        let (rows_latest, _) = load_inspect_rows_from_bytes(
+            &bytes,
+            &[],
+            Some("name"),
+            InspectMode::Simple,
+            1,
+        )
+        .expect("inspect latest change should load");
+        assert!(rows_latest.iter().any(|row| row.contains("Value: 2 (Int)")));
+
+        let (rows_older, _) = load_inspect_rows_from_bytes(
+            &bytes,
+            &[],
+            Some("name"),
+            InspectMode::Simple,
+            2,
+        )
+        .expect("inspect older change should load");
+        assert!(rows_older.iter().any(|row| row.contains("Value: 1 (Int)")));
+        assert!(rows_older
+            .iter()
+            .any(|row| row.contains("--- Selected Version Metadata ---")));
+    }
+
+    #[test]
+    fn inspect_rows_clamp_requested_version_index() {
+        let bytes = doc_bytes_with_scalar_versions();
+
+        let (rows, version_count) = load_inspect_rows_from_bytes(
+            &bytes,
+            &[],
+            Some("name"),
+            InspectMode::Simple,
+            99,
+        )
+        .expect("inspect load should succeed");
+
+        assert_eq!(version_count, 3);
+        assert!(rows.iter().any(|row| row.contains("Version index: 2/2")));
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("=== Automerge Inspect (simple, change-2) ===")));
+    }
+}
