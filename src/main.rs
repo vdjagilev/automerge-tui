@@ -14,7 +14,10 @@ use ratatui::Terminal;
 
 mod domain;
 mod domain_logic;
+mod input_dialog;
+mod input_editing;
 mod input_main;
+mod input_inspect;
 mod inspect;
 mod persistence;
 mod state;
@@ -24,7 +27,12 @@ use domain::{EntryKind, RootEntry, RootValue, ValueType};
 use domain_logic::{
     build_prop_value, normalize_list_keys, prop_value_to_editor, root_entry_display,
 };
+use input_dialog::{
+    map_exit_key_to_action, map_path_prompt_key_to_action, ExitKeyAction, PathPromptKeyAction,
+};
+use input_editing::{map_editing_key_to_action, EditingAction};
 use input_main::{map_main_key_to_action, MainAction};
+use input_inspect::{map_inspect_key_to_action, InspectAction};
 use inspect::{load_inspect_rows_from_bytes, load_inspect_rows_from_path};
 use persistence::{build_preview_doc_bytes, create_file_with_props, load_editable_properties_from_path};
 use state::{App, CurrentScreen, EditingField, InspectMode, PathPromptAction};
@@ -174,16 +182,20 @@ fn handle_main_keys(app: &mut App, code: KeyCode) {
 }
 
 fn handle_editing_keys(app: &mut App, code: KeyCode) {
-    match code {
-        KeyCode::Esc => {
+    let Some(action) = map_editing_key_to_action(app, code) else {
+        return;
+    };
+
+    match action {
+        EditingAction::Cancel => {
             app.current_screen = CurrentScreen::Main;
             app.currently_editing = None;
             app.editing_index = None;
             app.editing_kind = EntryKind::Scalar;
             app.status = String::from("Editing canceled");
         }
-        KeyCode::Tab => app.toggle_editing_field(),
-        KeyCode::Enter => {
+        EditingAction::ToggleField => app.toggle_editing_field(),
+        EditingAction::SubmitOrAdvance => {
             if matches!(app.currently_editing, Some(EditingField::Key)) {
                 app.currently_editing = Some(EditingField::Kind);
             } else if matches!(app.currently_editing, Some(EditingField::Kind)) {
@@ -200,119 +212,84 @@ fn handle_editing_keys(app: &mut App, code: KeyCode) {
                 app.commit_current_pair();
             }
         }
-        KeyCode::Left => {
-            if matches!(app.currently_editing, Some(EditingField::Type)) {
-                app.step_value_type(-1);
-            } else if matches!(app.currently_editing, Some(EditingField::Kind)) {
-                app.step_editing_kind(-1);
-            }
+        EditingAction::StepKind(delta) => app.step_editing_kind(delta),
+        EditingAction::StepType(delta) => app.step_value_type(delta),
+        EditingAction::BackspaceKey => {
+            app.key_input.pop();
         }
-        KeyCode::Right => {
-            if matches!(app.currently_editing, Some(EditingField::Type)) {
-                app.step_value_type(1);
-            } else if matches!(app.currently_editing, Some(EditingField::Kind)) {
-                app.step_editing_kind(1);
-            }
+        EditingAction::BackspaceValue => {
+            app.value_input.pop();
         }
-        KeyCode::Backspace => match app.currently_editing {
-            Some(EditingField::Key) => {
-                app.key_input.pop();
-            }
-            Some(EditingField::Value) => {
-                app.value_input.pop();
-            }
-            Some(EditingField::Kind) => {}
-            Some(EditingField::Type) => {}
-            None => {}
-        },
-        KeyCode::Char(ch) => match app.currently_editing {
-            Some(EditingField::Key) => app.key_input.push(ch),
-            Some(EditingField::Value) => app.value_input.push(ch),
-            Some(EditingField::Kind) => {
-                if ch == 's' || ch == 'S' {
-                    app.editing_kind = EntryKind::Scalar;
-                } else if ch == 't' || ch == 'T' {
-                    app.editing_kind = EntryKind::Text;
-                } else if ch == 'm' || ch == 'M' {
-                    app.editing_kind = EntryKind::Map;
-                } else if ch == 'l' || ch == 'L' {
-                    app.editing_kind = EntryKind::List;
-                }
-            }
-            Some(EditingField::Type) => {
-                if ch == 'a' || ch == 'A' {
-                    app.value_type = ValueType::Auto;
-                } else if ch == 's' || ch == 'S' {
-                    app.value_type = ValueType::Str;
-                } else if ch == 'i' || ch == 'I' {
-                    app.value_type = ValueType::Int;
-                } else if ch == 'u' || ch == 'U' {
-                    app.value_type = ValueType::Uint;
-                } else if ch == 'f' || ch == 'F' {
-                    app.value_type = ValueType::F64;
-                } else if ch == 'b' || ch == 'B' {
-                    app.value_type = ValueType::Bool;
-                } else if ch == 'n' || ch == 'N' {
-                    app.value_type = ValueType::Null;
-                } else if ch == 't' || ch == 'T' {
-                    app.value_type = ValueType::Timestamp;
-                } else if ch == 'c' || ch == 'C' {
-                    app.value_type = ValueType::Counter;
-                }
-            }
-            None => {}
-        },
-        _ => {}
+        EditingAction::SetKind(kind) => {
+            app.editing_kind = kind;
+        }
+        EditingAction::SetType(value_type) => {
+            app.value_type = value_type;
+        }
+        EditingAction::AppendKey(ch) => {
+            app.key_input.push(ch);
+        }
+        EditingAction::AppendValue(ch) => {
+            app.value_input.push(ch);
+        }
     }
 }
 
 fn handle_inspect_keys(app: &mut App, code: KeyCode) {
-    match code {
-        KeyCode::Char('q') => app.enter_exit_prompt(),
-        KeyCode::Char('b') | KeyCode::Esc => app.current_screen = CurrentScreen::Main,
-        KeyCode::Char('T') => app.toggle_theme(),
-        KeyCode::Char('d') => app.toggle_inspect_mode(),
-        KeyCode::Char('v') => app.reset_inspect_version(),
-        KeyCode::Left => app.step_inspect_version(-1),
-        KeyCode::Right => app.step_inspect_version(1),
-        KeyCode::Up => {
+    let Some(action) = map_inspect_key_to_action(code) else {
+        return;
+    };
+
+    match action {
+        InspectAction::EnterExitPrompt => app.enter_exit_prompt(),
+        InspectAction::BackToMain => app.current_screen = CurrentScreen::Main,
+        InspectAction::ToggleTheme => app.toggle_theme(),
+        InspectAction::ToggleMode => app.toggle_inspect_mode(),
+        InspectAction::ResetVersion => app.reset_inspect_version(),
+        InspectAction::StepVersion(delta) => app.step_inspect_version(delta),
+        InspectAction::ScrollUp => {
             app.inspect_scroll = app.inspect_scroll.saturating_sub(1);
         }
-        KeyCode::Down => {
+        InspectAction::ScrollDown => {
             let max = app.inspect_rows.len().saturating_sub(1) as u16;
             app.inspect_scroll = app.inspect_scroll.saturating_add(1).min(max);
         }
-        _ => {}
     }
 }
 
 fn handle_path_prompt_keys(app: &mut App, code: KeyCode) {
-    match code {
-        KeyCode::Esc => {
+    let Some(action) = map_path_prompt_key_to_action(code) else {
+        return;
+    };
+
+    match action {
+        PathPromptKeyAction::Cancel => {
             app.current_screen = CurrentScreen::Main;
             app.path_prompt_action = None;
             app.status = String::from("Path prompt canceled");
         }
-        KeyCode::Enter => {
+        PathPromptKeyAction::Submit => {
             app.submit_path_prompt();
         }
-        KeyCode::Backspace => {
+        PathPromptKeyAction::Backspace => {
             app.path_prompt_input.pop();
         }
-        KeyCode::Char(ch) => {
+        PathPromptKeyAction::AppendChar(ch) => {
             app.path_prompt_input.push(ch);
         }
-        _ => {}
     }
 }
 
 fn handle_exit_keys(app: &mut App, code: KeyCode) {
-    match code {
-        KeyCode::Char('y') => app.should_quit = true,
-        KeyCode::Char('n') | KeyCode::Char('q') | KeyCode::Esc => {
+    let Some(action) = map_exit_key_to_action(code) else {
+        return;
+    };
+
+    match action {
+        ExitKeyAction::ConfirmExit => app.should_quit = true,
+        ExitKeyAction::CancelExit => {
             app.current_screen = app.previous_screen;
         }
-        _ => {}
     }
 }
 
