@@ -7,3 +7,4 @@ Main prototype is ready, however, there are couple of quality improvements that 
 * [ ] Instead of "e" it probably should be "a" for "Adding"
 * [ ] Moving with UP/DOWN arrows for tabs in dialogues
 * [ ] Editing/Creating new property should be with buttons
+* [ ] Modify maps and other non-scalar
